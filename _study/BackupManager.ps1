@@ -1641,9 +1641,9 @@ function Show-JobEditor {
     $cbType = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; Width = 380 }
     foreach ($k in $Script:TypeInfo.Keys) { [void]$cbType.Items.Add($Script:TypeInfo[$k].Title) }
     $rows = @{}
-    $rows.Type = Add-Row $grid 'Что копируем' $cbType 'Выберите тип базы данных.' -Bold
+    $rows.Type = Add-Row $grid 'Что копируем' $cbType 'Что будем копировать: MySQL/MariaDB, PostgreSQL, SQL Server, файлы (1С, SQLite, Access, папки) или выгрузку 1С.' -Bold
     $tbName = New-TextBox 380 ([string]$j.Name)
-    $rows.Name = Add-Row $grid 'Название задания' $tbName 'Так будет называться папка с копиями на рабочем столе, например «Бухгалтерия».'
+    $rows.Name = Add-Row $grid 'Название задания' $tbName 'Имя задания — по нему создаётся папка с копиями внутри основной папки резервных копий, например «Бухгалтерия».'
     $chkEnabled = New-Check 'Задание включено (участвует в бэкапе)' (Get-BoolOr $j.Enabled $true)
     $rows.Enabled = Add-Row $grid '' $chkEnabled
 
@@ -1654,7 +1654,7 @@ function Show-JobEditor {
     $numPort = New-Number 0 65535 0 100
     $rows.Port = Add-Row $grid 'Порт' $numPort ' '
     $chkWin = New-Check 'Входить под текущей учётной записью Windows' (Get-BoolOr $j.UseWindowsAuth $false)
-    $rows.WinAuth = Add-Row $grid 'Способ входа' $chkWin
+    $rows.WinAuth = Add-Row $grid 'Способ входа' $chkWin 'Галочка — вход от имени текущего пользователя Windows (только SQL Server). Снимите галочку, чтобы войти логином и паролем базы.'
     $chkDbSsl = New-Check 'Требовать шифрование TLS' (Get-BoolOr $j.UseSsl $false)
     $rows.DbSsl = Add-Row $grid 'Защита соединения' $chkDbSsl 'MySQL: ssl-mode=REQUIRED; PostgreSQL: PGSSLMODE=require. Требует шифрование канала, но не проверяет имя и сертификат сервера. Включайте, если сервер настроен для TLS.'
     $chkTrustCert = New-Check 'Доверять сертификату сервера без проверки' (Get-BoolOr $j.TrustServerCertificate $false)
@@ -1705,7 +1705,7 @@ function Show-JobEditor {
     # 1С: выгрузка .dt
     $rbIbFile = New-Ctl RadioButton @{ Text = 'Файловая (папка с файлом 1Cv8.1CD)'; AutoSize = $true }
     $rbIbSrv = New-Ctl RadioButton @{ Text = 'Серверная (на сервере 1С:Предприятия)'; AutoSize = $true; Margin = (Pad 14 3 3 3) }
-    $rows.IbKind = Add-Row $grid 'Вид базы 1С' (New-Line @($rbIbFile, $rbIbSrv))
+    $rows.IbKind = Add-Row $grid 'Вид базы 1С' (New-Line @($rbIbFile, $rbIbSrv)) 'Файловая — база лежит в папке (файл 1Cv8.1CD). Серверная — база установлена на сервере 1С и доступна по имени.'
     $tbIbPath = New-TextBox 380 ([string]$j.BasePath)
     $btnIbBrowse = New-Button 'Обзор...'
     $rows.IbPath = Add-Row $grid 'Папка базы 1С' (New-Line @($tbIbPath, $btnIbBrowse)) 'Папка, где лежит 1Cv8.1CD, например \\PC-BUH\1CBases\Buh.'
@@ -3592,9 +3592,9 @@ $rFtpHost = Add-Row $ftpGrid 'Адрес сервера' (New-Line @($tbFtpHost,
 $numFtpPort = New-Number 1 65535 21
 $rFtpPort = Add-Row $ftpGrid 'Порт' $numFtpPort 'Обычно 21.'
 $tbFtpUser = New-TextBox 300
-$rFtpUser = Add-Row $ftpGrid 'Логин' $tbFtpUser
+$rFtpUser = Add-Row $ftpGrid 'Логин' $tbFtpUser 'Логин учётной записи на FTP-сервере, например backup. Это не учётная запись Windows.'
 $tbFtpPass = New-PasswordBox
-$rFtpPass = Add-Row $ftpGrid 'Пароль' $tbFtpPass 'Хранится в зашифрованном виде.'
+$rFtpPass = Add-Row $ftpGrid 'Пароль' $tbFtpPass 'Пароль от этой же учётной записи. Хранится в зашифрованном виде.'
 $tbFtpDir = New-TextBox 380
 $rFtpDir = Add-Row $ftpGrid 'Папка на сервере' $tbFtpDir 'Например /backups/office. Будет создана автоматически.'
 $chkSsl = New-Check 'Шифровать соединение (FTPS) - если сервер поддерживает'
@@ -3602,7 +3602,7 @@ $chkPassive = New-Check 'Пассивный режим (рекомендуетс
 $chkIgnoreCert = New-Check 'Не проверять сертификат сервера (только для своей локальной сети)'
 $optPanel = New-Ctl FlowLayoutPanel @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false }
 $optPanel.Controls.AddRange(@($chkSsl, $chkPassive, $chkIgnoreCert))
-$rFtpOpt = Add-Row $ftpGrid 'Параметры соединения' $optPanel
+$rFtpOpt = Add-Row $ftpGrid 'Параметры соединения' $optPanel 'FTPS — шифрование, если сервер его поддерживает. Пассивный режим оставьте включённым (выключите, если загрузка зависает). «Не проверять сертификат» — только для своего сервера с самоподписанным сертификатом.'
 $numFtpRet = New-Number 0 3650 30
 $rFtpRet = Add-Row $ftpGrid 'Хранить копии на FTP, дней' $numFtpRet '0 - никогда не удалять. Последние копии (см. раздел «Папка и хранение копий») не удаляются никогда.'
 $numFtpSpeed = New-Number 0 1000000 0 110
@@ -3611,7 +3611,7 @@ $chkFtpLogs = New-Check 'Выгружать отчёты (логи) на FTP'
 $chkTranslit = New-Check 'Писать русские имена файлов латиницей (рекомендуется)'
 $opt2 = New-Ctl FlowLayoutPanel @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false }
 $opt2.Controls.AddRange(@($chkFtpLogs, $chkTranslit))
-$rFtpOpt2 = Add-Row $ftpGrid 'Дополнительно' $opt2
+$rFtpOpt2 = Add-Row $ftpGrid 'Дополнительно' $opt2 'Отчёты — логи запусков. Латиница — для FTP-серверов, которые не понимают кириллицу в именах файлов.'
 $btnFtpTest = New-Button 'Проверить подключение к FTP' 0 'accent'
 $rFtpTest = Add-Row $ftpGrid '' $btnFtpTest 'Проверка входа, создания папки, записи и удаления тестового файла.'
 $ftpScroll.Controls.Add($ftpGrid)
@@ -3632,7 +3632,7 @@ function Write-FtpTab {
     $tbFtpUser.Text = [string]$x.User
     $tbFtpPass.Text = ''
     if ($x.Password) { $rFtpPass.Hint.Text = 'Пароль сохранён (зашифрован). Оставьте поле пустым, чтобы не менять.' }
-    else { $rFtpPass.Hint.Text = 'Хранится в зашифрованном виде.' }
+    else { $rFtpPass.Hint.Text = 'Пароль от этой же учётной записи. Хранится в зашифрованном виде.' }
     $tbFtpDir.Text = [string]$x.RemoteDir
     $chkSsl.Checked = Get-BoolOr $x.UseSsl $false
     $chkPassive.Checked = Get-BoolOr $x.Passive $true
@@ -3851,7 +3851,7 @@ $rClRet = Add-Row $clGrid 'Хранить копии в облаке, дней' 
 $numClSpeed = New-Number 0 1000000 0 110
 $rClSpeed = Add-Row $clGrid 'Ограничить скорость, КБ/с' $numClSpeed '0 - без ограничения.'
 $chkClLogs = New-Check 'Выгружать отчёты (логи) в облако'
-$rClLogs = Add-Row $clGrid 'Дополнительно' $chkClLogs
+$rClLogs = Add-Row $clGrid 'Дополнительно' $chkClLogs 'Отчёты — логи запусков будут лежать в папке Logs внутри папки копий.'
 $btnClTest = New-Button 'Проверить подключение' 0 'accent'
 $rClTest = Add-Row $clGrid '' $btnClTest 'Проверка входа, создания папки, записи и удаления тестового файла.'
 $clScroll.Controls.Add($clGrid)
@@ -4015,14 +4015,14 @@ $rKeep = Add-Row $stGrid 'Всегда оставлять последних к�
 $numFree = New-Number 0 10000 5
 $rFree = Add-Row $stGrid 'Минимум свободного места, ГБ' $numFree 'Если на диске меньше - бэкап не начнётся, в отчёте будет понятная ошибка.'
 $chkCompress = New-Check 'Сжимать копии в архив (экономит место и время выгрузки)'
-$rComp = Add-Row $stGrid 'Сжатие' $chkCompress
+$rComp = Add-Row $stGrid 'Сжатие' $chkCompress 'Уменьшает размер копии в несколько раз. Рекомендуется включить.'
 $cbFormat = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; Width = 380 }
 [void]$cbFormat.Items.AddRange(@('Автоматически (WinRAR, если нет - 7-Zip, если нет - ZIP)', 'ZIP (встроен в Windows)', '7z (нужен 7-Zip)', 'RAR (нужен WinRAR, рекомендуется для пароля)'))
-$rFmt = Add-Row $stGrid 'Формат архива' $cbFormat
+$rFmt = Add-Row $stGrid 'Формат архива' $cbFormat '«Авто» — лучший из установленных: WinRAR, затем 7-Zip, затем встроенный ZIP.'
 $tbArcPass = New-PasswordBox
 $rArcPass = Add-Row $stGrid 'Пароль на архив' $tbArcPass ' '
 $numLogs = New-Number 1 3650 60
-$rLogs = Add-Row $stGrid 'Хранить отчёты (логи), дней' $numLogs
+$rLogs = Add-Row $stGrid 'Хранить отчёты (логи), дней' $numLogs 'Сколько дней хранить отчёты о запусках. 0 — не удалять. По умолчанию 60.'
 
 $chkCopy = New-Check 'Дополнительно сохранять копии в сетевую папку или на другой диск'
 $chkCopy.Font = $Script:FontBold
@@ -4384,7 +4384,7 @@ $rNtWhen = Add-Row $ntGrid 'Когда сообщать' $ntWhen 'Сообщен
 
 $chkTg = New-Check 'Присылать сообщения в Telegram'
 $chkTg.Font = $Script:FontBold
-$rTg = Add-Row $ntGrid 'Telegram' $chkTg
+$rTg = Add-Row $ntGrid 'Telegram' $chkTg 'Включите и заполните ниже токен бота и ID чата.'
 $tbTgToken = New-PasswordBox
 $tbTgToken.Width = 380
 $rTgToken = Add-Row $ntGrid 'Токен бота' $tbTgToken 'Как получить: в Telegram найдите @BotFather, отправьте /newbot, придумайте имя - он пришлёт токен вида 123456789:AAE.... Хранится в зашифрованном виде.'
@@ -4393,7 +4393,7 @@ $rTgChat = Add-Row $ntGrid 'ID чата' $tbTgChat 'Напишите своем�
 
 $chkMail = New-Check 'Присылать письма на почту'
 $chkMail.Font = $Script:FontBold
-$rMail = Add-Row $ntGrid 'Электронная почта' $chkMail
+$rMail = Add-Row $ntGrid 'Электронная почта' $chkMail 'Включите и заполните ниже SMTP-сервер, логин и пароль.'
 $tbSmtp = New-TextBox 260
 $numSmtpPort = New-Number 1 65535 587 80
 $chkSmtpSsl = New-Check 'Шифрование (STARTTLS)' $true
@@ -4418,7 +4418,7 @@ $rWeekly = Add-Row $ntGrid 'Недельная сводка' $chkWeekly 'Кор�
 $chkTray = New-Check 'Показывать значок возле часов (зелёный - всё хорошо, красный - ошибка)'
 $rTray = Add-Row $ntGrid 'Значок на панели задач' $chkTray 'Значок запускается вместе с Windows. По нему видно состояние последнего бэкапа, при ошибке появляется всплывающее сообщение. Правой кнопкой мыши - быстрые действия.'
 $btnNtTest = New-Button 'Отправить проверочное сообщение' 0 'accent'
-$rNtTest = Add-Row $ntGrid '' $btnNtTest
+$rNtTest = Add-Row $ntGrid '' $btnNtTest 'Отправит проверочное сообщение в Telegram и на почту — убедитесь, что настройки рабочие.'
 $ntScroll.Controls.Add($ntGrid)
 $tabNotify.Controls.Add($ntScroll)
 
@@ -4523,7 +4523,7 @@ foreach ($dn in $Script:DayNames.Keys) {
 }
 $dayPanel = New-Ctl FlowLayoutPanel @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false }
 $dayPanel.Controls.AddRange(@($rbDaily, $rbDays, $daysLine))
-$rDays = Add-Row $scGrid 'Дни' $dayPanel
+$rDays = Add-Row $scGrid 'Дни' $dayPanel 'Отметьте дни, в которые запускать бэкап. При ежедневном расписании можно не трогать.'
 $chkLoggedOff = New-Check 'Выполнять, даже если я не вошёл в Windows'
 $rLoggedOff = Add-Row $scGrid 'Когда я не в системе' $chkLoggedOff 'Понадобится ввести пароль Windows. Без этой галочки бэкап выполняется, только пока вы вошли в систему (экран можно заблокировать).'
 $numRetries = New-Number 0 5 1 60
@@ -4630,9 +4630,9 @@ $lvBk = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $tr
 $rsPanel = New-Ctl Panel @{ Dock = 'Bottom'; Height = 250 }
 $rsGrid = New-Grid 190
 $lblRsSel = New-Ctl Label @{ AutoSize = $true; MaximumSize = (Sz 640 0); Text = 'Выберите копию в списке выше.'; ForeColor = $Script:C.Gray }
-$rRsSel = Add-Row $rsGrid 'Копия' $lblRsSel
+$rRsSel = Add-Row $rsGrid 'Копия' $lblRsSel 'Копия выбирается в списке выше — после выбора здесь появится её путь и дата.'
 $clbItems = New-Ctl CheckedListBox @{ Width = 420; Height = 60; CheckOnClick = $true; IntegralHeight = $false }
-$rRsItems = Add-Row $rsGrid 'Что восстановить' $clbItems
+$rRsItems = Add-Row $rsGrid 'Что восстановить' $clbItems 'Отметьте базы или файлы, которые вернуть из этой копии. По умолчанию отмечено всё.'
 $rbRsNew = New-Ctl RadioButton @{ Text = 'В новую базу:'; AutoSize = $true; Checked = $true; Margin = (Pad 3 6 3 3) }
 $tbRsName = New-TextBox 260
 $rbRsOver = New-Ctl RadioButton @{ Text = 'Заменить существующую (осторожно)'; AutoSize = $true; Margin = (Pad 16 6 3 3) }

@@ -338,6 +338,36 @@
              $rtb.SelectionStart = $rtb.TextLength
              $rtb.ScrollToCaret()
          }
+@@ -1608,9 +1641,9 @@
+     $cbType = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; Width = 380 }
+     foreach ($k in $Script:TypeInfo.Keys) { [void]$cbType.Items.Add($Script:TypeInfo[$k].Title) }
+     $rows = @{}
+-    $rows.Type = Add-Row $grid 'Что копируем' $cbType 'Выберите тип базы данных.' -Bold
++    $rows.Type = Add-Row $grid 'Что копируем' $cbType 'Что будем копировать: MySQL/MariaDB, PostgreSQL, SQL Server, файлы (1С, SQLite, Access, папки) или выгрузку 1С.' -Bold
+     $tbName = New-TextBox 380 ([string]$j.Name)
+-    $rows.Name = Add-Row $grid 'Название задания' $tbName 'Так будет называться папка с копиями на рабочем столе, например «Бухгалтерия».'
++    $rows.Name = Add-Row $grid 'Название задания' $tbName 'Имя задания — по нему создаётся папка с копиями внутри основной папки резервных копий, например «Бухгалтерия».'
+     $chkEnabled = New-Check 'Задание включено (участвует в бэкапе)' (Get-BoolOr $j.Enabled $true)
+     $rows.Enabled = Add-Row $grid '' $chkEnabled
+ 
+@@ -1621,7 +1654,7 @@
+     $numPort = New-Number 0 65535 0 100
+     $rows.Port = Add-Row $grid 'Порт' $numPort ' '
+     $chkWin = New-Check 'Входить под текущей учётной записью Windows' (Get-BoolOr $j.UseWindowsAuth $false)
+-    $rows.WinAuth = Add-Row $grid 'Способ входа' $chkWin
++    $rows.WinAuth = Add-Row $grid 'Способ входа' $chkWin 'Галочка — вход от имени текущего пользователя Windows (только SQL Server). Снимите галочку, чтобы войти логином и паролем базы.'
+     $chkDbSsl = New-Check 'Требовать шифрование TLS' (Get-BoolOr $j.UseSsl $false)
+     $rows.DbSsl = Add-Row $grid 'Защита соединения' $chkDbSsl 'MySQL: ssl-mode=REQUIRED; PostgreSQL: PGSSLMODE=require. Требует шифрование канала, но не проверяет имя и сертификат сервера. Включайте, если сервер настроен для TLS.'
+     $chkTrustCert = New-Check 'Доверять сертификату сервера без проверки' (Get-BoolOr $j.TrustServerCertificate $false)
+@@ -1672,7 +1705,7 @@
+     # 1С: выгрузка .dt
+     $rbIbFile = New-Ctl RadioButton @{ Text = 'Файловая (папка с файлом 1Cv8.1CD)'; AutoSize = $true }
+     $rbIbSrv = New-Ctl RadioButton @{ Text = 'Серверная (на сервере 1С:Предприятия)'; AutoSize = $true; Margin = (Pad 14 3 3 3) }
+-    $rows.IbKind = Add-Row $grid 'Вид базы 1С' (New-Line @($rbIbFile, $rbIbSrv))
++    $rows.IbKind = Add-Row $grid 'Вид базы 1С' (New-Line @($rbIbFile, $rbIbSrv)) 'Файловая — база лежит в папке (файл 1Cv8.1CD). Серверная — база установлена на сервере 1С и доступна по имени.'
+     $tbIbPath = New-TextBox 380 ([string]$j.BasePath)
+     $btnIbBrowse = New-Button 'Обзор...'
+     $rows.IbPath = Add-Row $grid 'Папка базы 1С' (New-Line @($tbIbPath, $btnIbBrowse)) 'Папка, где лежит 1Cv8.1CD, например \\PC-BUH\1CBases\Buh.'
 @@ -2692,6 +2725,10 @@
  $fitOvCols = {
      try {
@@ -349,7 +379,7 @@
          if ($w -lt 360) { Fit-ListViewLastColumn $lvOv; return }
          # Первые колонки имеют понятные минимумы, длинные значения получают
          # больше места. Последняя колонка забирает остаток, без горизонтального
-@@ -3548,7 +3585,10 @@
+@@ -3548,13 +3585,16 @@
  $chkFtp.Font = $Script:FontBold
  $rFtpOn = Add-Row $ftpGrid 'Выгрузка на FTP' $chkFtp 'Копии всегда сохраняются на этом компьютере. FTP - вторая копия на случай поломки диска, вируса-шифровальщика и т.п.' -Bold
  $tbFtpHost = New-TextBox 380
@@ -361,6 +391,41 @@
  $numFtpPort = New-Number 1 65535 21
  $rFtpPort = Add-Row $ftpGrid 'Порт' $numFtpPort 'Обычно 21.'
  $tbFtpUser = New-TextBox 300
+-$rFtpUser = Add-Row $ftpGrid 'Логин' $tbFtpUser
++$rFtpUser = Add-Row $ftpGrid 'Логин' $tbFtpUser 'Логин учётной записи на FTP-сервере, например backup. Это не учётная запись Windows.'
+ $tbFtpPass = New-PasswordBox
+-$rFtpPass = Add-Row $ftpGrid 'Пароль' $tbFtpPass 'Хранится в зашифрованном виде.'
++$rFtpPass = Add-Row $ftpGrid 'Пароль' $tbFtpPass 'Пароль от этой же учётной записи. Хранится в зашифрованном виде.'
+ $tbFtpDir = New-TextBox 380
+ $rFtpDir = Add-Row $ftpGrid 'Папка на сервере' $tbFtpDir 'Например /backups/office. Будет создана автоматически.'
+ $chkSsl = New-Check 'Шифровать соединение (FTPS) - если сервер поддерживает'
+@@ -3562,7 +3602,7 @@
+ $chkIgnoreCert = New-Check 'Не проверять сертификат сервера (только для своей локальной сети)'
+ $optPanel = New-Ctl FlowLayoutPanel @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false }
+ $optPanel.Controls.AddRange(@($chkSsl, $chkPassive, $chkIgnoreCert))
+-$rFtpOpt = Add-Row $ftpGrid 'Параметры соединения' $optPanel
++$rFtpOpt = Add-Row $ftpGrid 'Параметры соединения' $optPanel 'FTPS — шифрование, если сервер его поддерживает. Пассивный режим оставьте включённым (выключите, если загрузка зависает). «Не проверять сертификат» — только для своего сервера с самоподписанным сертификатом.'
+ $numFtpRet = New-Number 0 3650 30
+ $rFtpRet = Add-Row $ftpGrid 'Хранить копии на FTP, дней' $numFtpRet '0 - никогда не удалять. Последние копии (см. раздел «Папка и хранение копий») не удаляются никогда.'
+ $numFtpSpeed = New-Number 0 1000000 0 110
+@@ -3571,7 +3611,7 @@
+ $chkTranslit = New-Check 'Писать русские имена файлов латиницей (рекомендуется)'
+ $opt2 = New-Ctl FlowLayoutPanel @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false }
+ $opt2.Controls.AddRange(@($chkFtpLogs, $chkTranslit))
+-$rFtpOpt2 = Add-Row $ftpGrid 'Дополнительно' $opt2
++$rFtpOpt2 = Add-Row $ftpGrid 'Дополнительно' $opt2 'Отчёты — логи запусков. Латиница — для FTP-серверов, которые не понимают кириллицу в именах файлов.'
+ $btnFtpTest = New-Button 'Проверить подключение к FTP' 0 'accent'
+ $rFtpTest = Add-Row $ftpGrid '' $btnFtpTest 'Проверка входа, создания папки, записи и удаления тестового файла.'
+ $ftpScroll.Controls.Add($ftpGrid)
+@@ -3592,7 +3632,7 @@
+     $tbFtpUser.Text = [string]$x.User
+     $tbFtpPass.Text = ''
+     if ($x.Password) { $rFtpPass.Hint.Text = 'Пароль сохранён (зашифрован). Оставьте поле пустым, чтобы не менять.' }
+-    else { $rFtpPass.Hint.Text = 'Хранится в зашифрованном виде.' }
++    else { $rFtpPass.Hint.Text = 'Пароль от этой же учётной записи. Хранится в зашифрованном виде.' }
+     $tbFtpDir.Text = [string]$x.RemoteDir
+     $chkSsl.Checked = Get-BoolOr $x.UseSsl $false
+     $chkPassive.Checked = Get-BoolOr $x.Passive $true
 @@ -3635,6 +3675,127 @@
          [void](Invoke-BackendUi -ExtraArgs @('-TestOnly', '-FtpOnly') -Title 'Проверка подключения к FTP' -IsTest $true -Owner $main -ShotName 'test-ftp')
      })
@@ -489,6 +554,81 @@
  # ===========================================================================
  # Раздел: Облачное хранение
  # ===========================================================================
+@@ -3690,7 +3851,7 @@
+ $numClSpeed = New-Number 0 1000000 0 110
+ $rClSpeed = Add-Row $clGrid 'Ограничить скорость, КБ/с' $numClSpeed '0 - без ограничения.'
+ $chkClLogs = New-Check 'Выгружать отчёты (логи) в облако'
+-$rClLogs = Add-Row $clGrid 'Дополнительно' $chkClLogs
++$rClLogs = Add-Row $clGrid 'Дополнительно' $chkClLogs 'Отчёты — логи запусков будут лежать в папке Logs внутри папки копий.'
+ $btnClTest = New-Button 'Проверить подключение' 0 'accent'
+ $rClTest = Add-Row $clGrid '' $btnClTest 'Проверка входа, создания папки, записи и удаления тестового файла.'
+ $clScroll.Controls.Add($clGrid)
+@@ -3854,14 +4015,14 @@
+ $numFree = New-Number 0 10000 5
+ $rFree = Add-Row $stGrid 'Минимум свободного места, ГБ' $numFree 'Если на диске меньше - бэкап не начнётся, в отчёте будет понятная ошибка.'
+ $chkCompress = New-Check 'Сжимать копии в архив (экономит место и время выгрузки)'
+-$rComp = Add-Row $stGrid 'Сжатие' $chkCompress
++$rComp = Add-Row $stGrid 'Сжатие' $chkCompress 'Уменьшает размер копии в несколько раз. Рекомендуется включить.'
+ $cbFormat = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; Width = 380 }
+ [void]$cbFormat.Items.AddRange(@('Автоматически (WinRAR, если нет - 7-Zip, если нет - ZIP)', 'ZIP (встроен в Windows)', '7z (нужен 7-Zip)', 'RAR (нужен WinRAR, рекомендуется для пароля)'))
+-$rFmt = Add-Row $stGrid 'Формат архива' $cbFormat
++$rFmt = Add-Row $stGrid 'Формат архива' $cbFormat '«Авто» — лучший из установленных: WinRAR, затем 7-Zip, затем встроенный ZIP.'
+ $tbArcPass = New-PasswordBox
+ $rArcPass = Add-Row $stGrid 'Пароль на архив' $tbArcPass ' '
+ $numLogs = New-Number 1 3650 60
+-$rLogs = Add-Row $stGrid 'Хранить отчёты (логи), дней' $numLogs
++$rLogs = Add-Row $stGrid 'Хранить отчёты (логи), дней' $numLogs 'Сколько дней хранить отчёты о запусках. 0 — не удалять. По умолчанию 60.'
+ 
+ $chkCopy = New-Check 'Дополнительно сохранять копии в сетевую папку или на другой диск'
+ $chkCopy.Font = $Script:FontBold
+@@ -4223,7 +4384,7 @@
+ 
+ $chkTg = New-Check 'Присылать сообщения в Telegram'
+ $chkTg.Font = $Script:FontBold
+-$rTg = Add-Row $ntGrid 'Telegram' $chkTg
++$rTg = Add-Row $ntGrid 'Telegram' $chkTg 'Включите и заполните ниже токен бота и ID чата.'
+ $tbTgToken = New-PasswordBox
+ $tbTgToken.Width = 380
+ $rTgToken = Add-Row $ntGrid 'Токен бота' $tbTgToken 'Как получить: в Telegram найдите @BotFather, отправьте /newbot, придумайте имя - он пришлёт токен вида 123456789:AAE.... Хранится в зашифрованном виде.'
+@@ -4232,7 +4393,7 @@
+ 
+ $chkMail = New-Check 'Присылать письма на почту'
+ $chkMail.Font = $Script:FontBold
+-$rMail = Add-Row $ntGrid 'Электронная почта' $chkMail
++$rMail = Add-Row $ntGrid 'Электронная почта' $chkMail 'Включите и заполните ниже SMTP-сервер, логин и пароль.'
+ $tbSmtp = New-TextBox 260
+ $numSmtpPort = New-Number 1 65535 587 80
+ $chkSmtpSsl = New-Check 'Шифрование (STARTTLS)' $true
+@@ -4257,7 +4418,7 @@
+ $chkTray = New-Check 'Показывать значок возле часов (зелёный - всё хорошо, красный - ошибка)'
+ $rTray = Add-Row $ntGrid 'Значок на панели задач' $chkTray 'Значок запускается вместе с Windows. По нему видно состояние последнего бэкапа, при ошибке появляется всплывающее сообщение. Правой кнопкой мыши - быстрые действия.'
+ $btnNtTest = New-Button 'Отправить проверочное сообщение' 0 'accent'
+-$rNtTest = Add-Row $ntGrid '' $btnNtTest
++$rNtTest = Add-Row $ntGrid '' $btnNtTest 'Отправит проверочное сообщение в Telegram и на почту — убедитесь, что настройки рабочие.'
+ $ntScroll.Controls.Add($ntGrid)
+ $tabNotify.Controls.Add($ntScroll)
+ 
+@@ -4362,7 +4523,7 @@
+ }
+ $dayPanel = New-Ctl FlowLayoutPanel @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false }
+ $dayPanel.Controls.AddRange(@($rbDaily, $rbDays, $daysLine))
+-$rDays = Add-Row $scGrid 'Дни' $dayPanel
++$rDays = Add-Row $scGrid 'Дни' $dayPanel 'Отметьте дни, в которые запускать бэкап. При ежедневном расписании можно не трогать.'
+ $chkLoggedOff = New-Check 'Выполнять, даже если я не вошёл в Windows'
+ $rLoggedOff = Add-Row $scGrid 'Когда я не в системе' $chkLoggedOff 'Понадобится ввести пароль Windows. Без этой галочки бэкап выполняется, только пока вы вошли в систему (экран можно заблокировать).'
+ $numRetries = New-Number 0 5 1 60
+@@ -4469,9 +4630,9 @@
+ $rsPanel = New-Ctl Panel @{ Dock = 'Bottom'; Height = 250 }
+ $rsGrid = New-Grid 190
+ $lblRsSel = New-Ctl Label @{ AutoSize = $true; MaximumSize = (Sz 640 0); Text = 'Выберите копию в списке выше.'; ForeColor = $Script:C.Gray }
+-$rRsSel = Add-Row $rsGrid 'Копия' $lblRsSel
++$rRsSel = Add-Row $rsGrid 'Копия' $lblRsSel 'Копия выбирается в списке выше — после выбора здесь появится её путь и дата.'
+ $clbItems = New-Ctl CheckedListBox @{ Width = 420; Height = 60; CheckOnClick = $true; IntegralHeight = $false }
+-$rRsItems = Add-Row $rsGrid 'Что восстановить' $clbItems
++$rRsItems = Add-Row $rsGrid 'Что восстановить' $clbItems 'Отметьте базы или файлы, которые вернуть из этой копии. По умолчанию отмечено всё.'
+ $rbRsNew = New-Ctl RadioButton @{ Text = 'В новую базу:'; AutoSize = $true; Checked = $true; Margin = (Pad 3 6 3 3) }
+ $tbRsName = New-TextBox 260
+ $rbRsOver = New-Ctl RadioButton @{ Text = 'Заменить существующую (осторожно)'; AutoSize = $true; Margin = (Pad 16 6 3 3) }
 @@ -5039,13 +5200,129 @@
      [void]$f.ShowDialog($main)
      if ($Script:WizResult) {
@@ -631,7 +771,7 @@
  Версия 1.3.2: усилены проверки безопасности SFTP и временной рабочей папки, проверка сертификата SQL Server по умолчанию не отключается; добавлены настройки TLS для MySQL/PostgreSQL. Доработан интерфейс — тёмная тема, компактный главный экран с основными действиями и тремя карточками, выдвижная панель настроек по кнопке с шестерёнкой вместо постоянного бокового меню. На главном экране сразу показываются все найденные базы с отдельной галочкой «Резервировать», а при ручном запуске можно выбрать папку для копий. Добавлены выбор основной папки хранения, автоматическая загрузка индивидуальных настроек, мастер первоначальной настройки, ускорен запуск. Все возможности предыдущих версий сохранены.
  
  ## Изменения интерфейса, логики отображения и производительности
-@@ -456,4 +458,21 @@
+@@ -456,4 +458,27 @@
  - восстановление с заменой не уничтожает прежние данные до успешной загрузки новых; опись копии (пути, метка времени) проверяется на подмену;
  - ZIP проверяется по SHA-256 каждого файла (встроенная распаковка .NET не проверяет CRC); скрытые файлы теперь архивируются, проверяются и восстанавливаются;
  - обнаружение: клиенты ищутся и в стандартных каталогах, запросы идут с таймаутом без ожидания пароля, ошибки клиента не попадают в список баз, быстрая проверка не выдаёт «Найдена» за подтверждённую; SQLite, Access и DBF определяются по заголовку файла в просматриваемых папках;
@@ -655,6 +795,12 @@
 +- **Читаемость кода:** оба основных скрипта получили «карту» файлов с перечнем блоков, а движок — 16 разделителей групп функций (журнал, конфигурация, утилиты, хранилище, FTP, создание копий, ротация, цикл задания, уведомления, восстановление, шифрование, облако, дифференциалы, история, 1С). Код не менялся — только комментарии.
 +
 +Напоминание: пароли и другие секреты автоматически не подтягиваются — это осознанное ограничение безопасности; их вводит пользователь, и они хранятся в зашифрованном виде (DPAPI).
++
++## Что упрощено: подсказки к каждой настройке
++
++- У каждой настройки теперь есть понятная подсказка под полем: **что вводить, в каком формате, с примером и откуда взять значение**. Например: логин FTP — «это не учётная запись Windows»; формат архива — «Авто — лучший из установленных: WinRAR, затем 7-Zip, затем ZIP»; «Дни» — какие дни отметить; Telegram и почта — «включите и заполните поля ниже»; «Способ входа» и «Вид базы 1С» — когда что выбирать.
++- Исправлена устаревшая подсказка в редакторе задания: папка с копиями создаётся в **основной папке резервных копий**, а не на рабочем столе (как было в старых версиях).
++- Подсказки у полей облака и портов, как и раньше, меняются сами в зависимости от выбранного сервиса или типа базы.
 --- a/AUDIT-REPORT.md
 +++ b/AUDIT-REPORT.md
 @@ -1,4 +1,4 @@
@@ -663,7 +809,7 @@
  
  ## 0. Главное: что проверялось и чем
  
-@@ -203,3 +203,64 @@
+@@ -203,3 +203,74 @@
  
  - Windows PowerShell 5.1 Parser API для каждого `.ps1`; исполнение `tests/test-*.ps1`; запуск WinForms; клики/потоки/DPI/доступность; фактические ACL на Windows; Планировщик; реальное резервное копирование и восстановление для MySQL/MariaDB, PostgreSQL, SQL Server, SQLite, Access/DBF и 1С; SFTP/FTPS/rclone; проверка TLS на сетевом уровне; нагрузочное тестирование и поведение после внезапного завершения процесса.
  - В текущем повторном аудите дополнительно сверены параметры SFTP HostKey, TLS MySQL/MariaDB и sqlcmd с документацией поставщиков. Эти внешние документы уточняют контракт параметров, но не заменяют интеграционные испытания на Windows. Следовательно, эта сборка прошла статическую инженерную проверку, но **не является подтверждённой эксплуатационными испытаниями Windows-сборкой**.
@@ -728,6 +874,16 @@
 +`tools/pslint.py` по 14 файлам: 344 функции, 0 замечаний; UTF-8 BOM; целостность ZIP; сохранение строк, требуемых `test-ui-audit` (статус мастера, кнопка «Поиск серверов в сети») и прочих проверок тестов. **НЕ проверено:** открытие окон, сканирование в реальной сети, работа мастера и подстановка адреса на Windows.
 +
 +**Дополнительно найден и исправлен старый дефект теста** (существовал и в исходной 1.3.2, проверено на оригинале): `tests/test-ui-audit.ps1`, проверка «статус незавершённого мастера» искала подстроку `раздел «Папка и хранение копий».`, тогда как статус в коде — `в разделе «Папка и хранение копий».` (с буквой «е»). Паттерн приведён к фактической строке; на исходном пакете эта проверка заведомо проваливалась.
++
++## 16. Упрощение подсказок настроек (18.12.2026)
++
++**Статус: ИЗМЕНЕНО, НЕ ПРОВЕРЕНО запуском.** Изменялись только тексты подсказок (4-й аргумент `Add-Row` и связанные `Hint.Text`); разметка, обработчики, конфигурация и движок не менялись.
++
++- Добавлены подсказки там, где их не было: «Способ входа», «Вид базы 1С» (редактор задания); «Логин» и «Пароль», «Параметры соединения», «Дополнительно» (FTP); «Дополнительно» (облако); «Сжатие», «Формат архива», «Хранить отчёты» (хранение); «Telegram», «Электронная почта», кнопка проверки уведомлений; «Дни» (расписание); «Копия», «Что восстановить» (восстановление).
++- Исправлена устаревшая подсказка «Название задания»: вместо «папка с копиями на рабочем столе» — «папка с копиями внутри основной папки резервных копий» (соответствует схеме `BackupRootPath` текущей версии).
++- Формула текстов: что вводить → формат/пример → откуда взять значение; необязательные поля помечены явно (где так уже было — сохранено).
++- Динамические подсказки (порт по типу СУБД, поля облака по сервису, «пароль сохранён») не тронуты — они уже работают.
++- Проверено статически: pslint (0 замечаний), UTF-8 BOM, отсутствие строк, запрещённых проверками `test-ui-audit` («Копируемые базы», «Сделать бэкап сейчас», «раздел «Журнал запусков»» и др.), сохранение всех фиксируемых тестами строк. Окна не запускались.
 --- a/tests/test-engine-safety.ps1
 +++ b/tests/test-engine-safety.ps1
 @@ -1,4 +1,4 @@
