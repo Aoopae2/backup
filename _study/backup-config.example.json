@@ -1,0 +1,204 @@
+﻿{
+  "ExampleConfig": true,
+  "BackupRootPath": "",
+  "BackupRootName": "Бэкапы баз данных",
+  "DesktopPath": "",
+  "RetentionDays": 14,
+  "MinKeepCount": 3,
+  "LogRetentionDays": 60,
+  "MinFreeSpaceGB": 10,
+  "Compress": true,
+  "KeepUncompressed": false,
+  "ArchivePassword": "",
+  "ArchiveFormat": "auto",
+  "JobRetries": 1,
+  "JobRetryDelayMin": 5,
+  "VerifyWeekly": true,
+  "WeeklySummary": true,
+  "Tray": true,
+  "Tools": {
+    "mysql": "",
+    "mysqldump": "",
+    "psql": "",
+    "pg_dump": "",
+    "pg_restore": "",
+    "pg_dumpall": "",
+    "sqlcmd": "",
+    "7z": "C:\\Program Files\\7-Zip\\7z.exe",
+    "rar": "C:\\Program Files\\WinRAR\\Rar.exe",
+    "WinSCP": "",
+    "rclone": ""
+  },
+  "Ftp": {
+    "Enabled": true,
+    "Host": "ftp.example.com",
+    "Port": 21,
+    "User": "backup",
+    "Password": "dpapi:ВСТАВЬТЕ_СЮДА_РЕЗУЛЬТАТ_-EncryptPassword",
+    "RemoteDir": "/backups/office",
+    "UseSsl": false,
+    "IgnoreCertErrors": false,
+    "Passive": true,
+    "Retries": 3,
+    "RetryDelaySec": 15,
+    "TimeoutSec": 300,
+    "RetentionDays": 30,
+    "UploadLogs": true,
+    "Transliterate": true,
+    "MaxSpeedKBps": 0
+  },
+  "Retention": {
+    "Mode": "gfs",
+    "Daily": 7,
+    "Weekly": 4,
+    "Monthly": 12,
+    "Yearly": 0
+  },
+  "CopyTo": {
+    "Enabled": false,
+    "Path": "\\\\NAS\\Backup",
+    "User": "NAS\\backup",
+    "Password": "dpapi:..."
+  },
+  "Cloud": {
+    "Enabled": false,
+    "Kind": "yandex",
+    "Url": "",
+    "User": "ivanov@yandex.ru",
+    "Password": "dpapi:ПАРОЛЬ_ПРИЛОЖЕНИЯ_ЯНДЕКСА",
+    "Bucket": "",
+    "Region": "us-east-1",
+    "AccessKey": "",
+    "SecretKey": "",
+    "Host": "",
+    "Port": 22,
+    "KeyFile": "",
+    "HostKey": "",
+    "Remote": "",
+    "RemoteDir": "backups",
+    "RetentionDays": 30,
+    "MaxSpeedKBps": 0,
+    "UploadLogs": true
+  },
+  "Notify": {
+    "When": "always",
+    "StaleCheck": true,
+    "StaleHours": 36,
+    "Telegram": {
+      "Enabled": false,
+      "BotToken": "dpapi:...",
+      "ChatId": "123456789"
+    },
+    "Email": {
+      "Enabled": false,
+      "SmtpServer": "smtp.yandex.ru",
+      "Port": 587,
+      "UseSsl": true,
+      "User": "backup@example.ru",
+      "Password": "dpapi:...",
+      "From": "",
+      "To": [
+        "admin@example.ru"
+      ]
+    }
+  },
+  "Jobs": [
+    {
+      "Name": "Бухгалтерия MySQL",
+      "Type": "MySQL",
+      "Enabled": true,
+      "Host": "192.168.1.10",
+      "Port": 3306,
+      "User": "backup",
+      "Password": "env:BK_MYSQL_PASS",
+      "Databases": [
+        "*"
+      ],
+      "Exclude": [
+        "test*"
+      ],
+      "IncludeSystem": false,
+      "DisableEvents": false,
+      "ExtraArgs": []
+    },
+    {
+      "Name": "Сайт PostgreSQL",
+      "Type": "PostgreSQL",
+      "Enabled": true,
+      "Host": "SRV-WEB",
+      "Port": 5432,
+      "User": "backup",
+      "Password": "dpapi:...",
+      "Databases": [
+        "shop",
+        "crm"
+      ],
+      "IncludeGlobals": true
+    },
+    {
+      "Name": "Склад MSSQL",
+      "Type": "MSSQL",
+      "Enabled": true,
+      "Host": "SRV-SQL",
+      "Instance": "SQLEXPRESS",
+      "UseWindowsAuth": false,
+      "User": "backup",
+      "Password": "dpapi:...",
+      "Databases": [
+        "*"
+      ],
+      "ServerBackupPath": "D:\\SQLBackup",
+      "ShareBackupPath": "\\\\SRV-SQL\\SQLBackup",
+      "CopyOnly": false,
+      "SqlCompression": false,
+      "TrustServerCertificate": false,
+      "KeepOnServer": false,
+      "Differential": true,
+      "FullEveryDays": 7
+    },
+    {
+      "Name": "1С Торговля (файловая)",
+      "Type": "File",
+      "Enabled": true,
+      "SourcePath": "\\\\PC-OFFICE2\\1CBases\\Trade",
+      "Include": [
+        "*.1CD"
+      ],
+      "Exclude": [],
+      "Recurse": false,
+      "VerifyHash": true,
+      "ShareUser": "PC-OFFICE2\\backup",
+      "SharePassword": "dpapi:...",
+      "Differential": false,
+      "FullEveryDays": 7
+    },
+    {
+      "Name": "1С Бухгалтерия (выгрузка .dt)",
+      "Type": "OneC",
+      "Enabled": false,
+      "BaseKind": "Server",
+      "Server": "SRV-1C",
+      "Ref": "buh",
+      "User": "Администратор",
+      "Password": "dpapi:...",
+      "UnlockCode": "",
+      "TimeoutSec": 14400,
+      "OneCMode": "dt",
+      "KickUsers": true,
+      "KickWaitMin": 5,
+      "KickMessage": "Через 5 минут начнётся резервное копирование, сохраните работу",
+      "RasServer": "SRV-1C:1545",
+      "ClusterUser": "",
+      "ClusterPassword": "",
+      "RacPath": ""
+    },
+    {
+      "Name": "1С Розница (копия файла без остановки)",
+      "Type": "OneC",
+      "Enabled": false,
+      "BaseKind": "File",
+      "BasePath": "\\\\PC-OFFICE3\\1CBases\\Retail",
+      "OneCMode": "copy"
+    }
+  ]
+}
