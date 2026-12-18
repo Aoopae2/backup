@@ -550,6 +550,13 @@ function Test-ListViewVScroll($lv) {
     } catch { return $false }
 }
 
+function Set-TextFormat($fmt) {
+    $fmt.Alignment = [System.Drawing.StringAlignment]::Near
+    $fmt.LineAlignment = [System.Drawing.StringAlignment]::Center
+    $fmt.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
+    $fmt.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+}
+
 function Fit-ListViewLastColumn($lv) {
     if ($null -eq $lv) { return }
     try {
@@ -574,9 +581,11 @@ function Set-ListViewRowBack($it, $Color) {
     # статуса были одинаковыми во всех столбцах, включая первый столбец
     # с галочкой, и текст не оказался системным чёрным на тёмном фоне.
     try {
-        foreach ($si in @($it.SubItems)) {
+        $fg = $it.ForeColor
+        $setFg = ($fg.A -gt 0)
+        foreach ($si in $it.SubItems) {
             $si.BackColor = $Color
-            if ($it.ForeColor.A -gt 0) { $si.ForeColor = $it.ForeColor }
+            if ($setFg) { $si.ForeColor = $fg }
         }
     } catch { }
 }
@@ -584,12 +593,14 @@ function Set-ListViewRowBack($it, $Color) {
 function Set-ListViewBanding($lv) {
     if ($null -eq $lv) { return }
     try {
+        $row = $Script:LvTheme.Row
+        $rowAlt = $Script:LvTheme.RowAlt
         $count = $lv.Items.Count
         for ($i = 0; $i -lt $count; $i++) {
             $it = $lv.Items[$i]
             if ($null -eq $it) { continue }
-            if (($i % 2) -eq 1) { Set-ListViewRowBack $it $Script:LvTheme.RowAlt }
-            else { Set-ListViewRowBack $it $Script:LvTheme.Row }
+            if (($i % 2) -eq 1) { Set-ListViewRowBack $it $rowAlt }
+            else { Set-ListViewRowBack $it $row }
         }
         # Раскраска вызывается сразу после заполнения списка: заодно
         # пересчитываем ширину последней колонки, потому что после появления
@@ -634,10 +645,7 @@ function Initialize-ListViewTheme($lv) {
             $tr = New-Object System.Drawing.Rectangle(($r.Left + 10), $r.Top, [Math]::Max(1, ($r.Width - 20)), $r.Height)
             $fmt = New-Object System.Drawing.StringFormat
             try {
-                $fmt.Alignment = [System.Drawing.StringAlignment]::Near
-                $fmt.LineAlignment = [System.Drawing.StringAlignment]::Center
-                $fmt.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
-                $fmt.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+                Set-TextFormat $fmt
                 $g.DrawString([string]$e.Header.Text, $headerFont, $headerTextBrush, $tr, $fmt)
             } finally { $fmt.Dispose() }
         }.GetNewClosure())
@@ -795,10 +803,7 @@ function Set-ComboBoxDark($cb) {
                         $brush = $bg
                         if (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -ne 0) { $brush = $selBg }
                         $e.Graphics.FillRectangle($brush, $r)
-                        $fmt.Alignment = [System.Drawing.StringAlignment]::Near
-                        $fmt.LineAlignment = [System.Drawing.StringAlignment]::Center
-                        $fmt.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
-                        $fmt.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+                        Set-TextFormat $fmt
                         $tr = New-Object System.Drawing.RectangleF(($r.X + 4), $r.Y, [Math]::Max(1, ($r.Width - 8)), $r.Height)
                         $e.Graphics.DrawString([string]$s.GetItemText($s.Items[$e.Index]), $s.Font, $fg, $tr, $fmt)
                     } finally {
@@ -1208,6 +1213,47 @@ function Read-LogLines([string]$Path) {
     $parts = $text -split "`r?`n"
     if ($parts.Count -le 1) { return , @() }
     return , @($parts[0..($parts.Count - 2)])
+}
+
+# История запусков открывает до 200 журналов за раз: полное чтение каждого
+# файла (Read-LogLines читает целиком) на больших логах заметно тормозит
+# вкладку «Журнал запусков» на слабых дисках. Для строки истории нужны
+# первые строки — вид запуска — и хвост с итогом и кодом выхода.
+function Read-LogEdges([string]$Path, [int]$HeadBytes = 8192, [int]$TailBytes = 65536) {
+    $empty = [pscustomobject]@{ Head = @(); Tail = @() }
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $empty }
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+        $len = $fs.Length
+        if ($len -le ($HeadBytes + $TailBytes)) {
+            # Маленький журнал читается целиком — это дешевле двух обращений.
+            $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
+            $text = $sr.ReadToEnd()
+            $sr.Dispose()
+            $all = @($text -split "`r?`n")
+            if ($all.Count -gt 0 -and $all[$all.Count - 1] -eq '') { $all = @($all[0..($all.Count - 2)]) }
+            return [pscustomobject]@{ Head = @($all | Select-Object -First 4); Tail = $all }
+        }
+        $hb = New-Object byte[] $HeadBytes
+        [void]$fs.Read($hb, 0, $HeadBytes)
+        $headText = [System.Text.Encoding]::UTF8.GetString($hb)
+        $head = @(($headText -split "`r?`n") | Select-Object -First 4)
+        $tb = New-Object byte[] $TailBytes
+        $fs.Position = $len - $TailBytes
+        [void]$fs.Read($tb, 0, $TailBytes)
+        $tailText = [System.Text.Encoding]::UTF8.GetString($tb)
+        # Первая строка хвоста может быть обрезана границей чтения — отбрасываем её.
+        $nl = [regex]::Match($tailText, "`r?`n")
+        if ($nl.Success) { $tailText = $tailText.Substring($nl.Index + $nl.Length) }
+        $tail = @($tailText -split "`r?`n")
+        if ($tail.Count -gt 0 -and $tail[$tail.Count - 1] -eq '') { $tail = @($tail[0..($tail.Count - 2)]) }
+        return [pscustomobject]@{ Head = $head; Tail = $tail }
+    } catch {
+        return $empty
+    } finally {
+        if ($fs) { $fs.Dispose() }
+    }
 }
 
 # Инкрементальное чтение лога для активного окна. Раньше каждые 300 мс
@@ -2191,8 +2237,27 @@ function Expand-IpRange([string]$Text) {
     return , $res
 }
 
-function Show-ScanDialog {
-    $f = New-Ctl Form @{ Text = 'Поиск баз данных в сети'; Size = (Sz 860 560); MinimumSize = (Sz 700 420); StartPosition = 'CenterParent'; Font = $Script:FontMain; ShowInTaskbar = $false; MinimizeBox = $false }
+function Show-NetScanDialog {
+    param([ValidateSet('Db', 'Ftp')][string]$Mode = 'Db')
+    # Один каркас для двух поисков: базы (порты $Script:ScanPorts, кнопка
+    # «Добавить задание») и FTP (порт 21, приветствие, возврат адреса) —
+    # окно, поле диапазона, кнопка «Искать» и цикл проверки общие для обоих.
+    $isFtp = ($Mode -eq 'Ftp')
+    if ($isFtp) {
+        $Script:FtpScanResult = $null
+        $f = New-Ctl Form @{ Text = 'Поиск FTP-серверов в сети'; Size = (Sz 780 480); MinimumSize = (Sz 640 360); StartPosition = 'CenterParent'; Font = $Script:FontMain; ShowInTaskbar = $false; MinimizeBox = $false }
+        $lblText = 'Порт 21 (FTP). Для открытого сервера читается приветствие «220» — так видно, что это именно FTP-сервер.'
+        $cols = @(@('Адрес', 130), @('Имя компьютера', 230), @('Порт', 60), @('Приветствие сервера', 300))
+        $hintText = 'Ищется только порт 21 в указанном диапазоне. После выбора адрес и порт подставятся в настройки FTP — останется ввести логин и пароль.'
+        $actionText = 'Использовать выбранный'
+    }
+    else {
+        $f = New-Ctl Form @{ Text = 'Поиск баз данных в сети'; Size = (Sz 860 560); MinimumSize = (Sz 700 420); StartPosition = 'CenterParent'; Font = $Script:FontMain; ShowInTaskbar = $false; MinimizeBox = $false }
+        $lblText = 'Порты: MySQL 3306, PostgreSQL 5432, SQL Server 1433, 1С 1541, SMB 445.'
+        $cols = @(@('Адрес', 120), @('Имя компьютера', 220), @('Порт', 70), @('Что найдено', 200))
+        $hintText = 'Проверяются открытые порты. Для подключения к базе отдельно нужны логин и пароль. Пример диапазона: 192.168.1.1-254.'
+        $actionText = 'Добавить задание для выбранного...'
+    }
     # Поле диапазона и кнопка находятся в первой строке, пояснение — отдельно.
     # Длинный текст больше не выталкивает кнопку за край на узких окнах.
     $top = New-Ctl TableLayoutPanel @{ Dock = 'Top'; Height = 84; ColumnCount = 1; RowCount = 2; Padding = (Pad 8 6 8 4) }
@@ -2202,32 +2267,77 @@ function Show-ScanDialog {
     $topRow = New-Ctl FlowLayoutPanel @{ Dock = 'Fill'; WrapContents = $true; FlowDirection = 'LeftToRight'; Margin = (Pad 0 0 0 0) }
     $tbRange = New-TextBox 260 (Get-LocalRange)
     $btnGo = New-Button 'Искать' 0 'accent'
-    $lblSt = New-Ctl Label @{ Dock = 'Fill'; AutoSize = $false; AutoEllipsis = $true; Margin = (Pad 3 2 3 0); ForeColor = $Script:C.Gray; Text = 'Порты: MySQL 3306, PostgreSQL 5432, SQL Server 1433, 1С 1541, SMB 445.' }
+    $lblSt = New-Ctl Label @{ Dock = 'Fill'; AutoSize = $false; AutoEllipsis = $true; Margin = (Pad 3 2 3 0); ForeColor = $Script:C.Gray; Text = $lblText }
     $topRow.Controls.AddRange(@((New-Ctl Label @{ Text = 'Адреса:'; AutoSize = $true; Margin = (Pad 3 8 3 3) }), $tbRange, $btnGo))
     $top.Controls.Add($topRow, 0, 0); $top.Controls.Add($lblSt, 0, 1)
     $lv = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true; GridLines = $true; MultiSelect = $false; HideSelection = $false }
-    [void]$lv.Columns.Add('Адрес', 120); [void]$lv.Columns.Add('Имя компьютера', 220); [void]$lv.Columns.Add('Порт', 70); [void]$lv.Columns.Add('Что найдено', 200)
+    foreach ($c in $cols) { [void]$lv.Columns.Add($c[0], $c[1]) }
     Initialize-ListViewTheme $lv
     $bottom = New-Ctl FlowLayoutPanel @{ Dock = 'Bottom'; Height = 58; FlowDirection = 'RightToLeft'; Padding = (Pad 8 6 8 0) }
     $btnClose = New-Button 'Закрыть'
-    $btnAddJob = New-Button 'Добавить задание для выбранного...' 0 'primary'
-    $btnAddJob.Enabled = $false
-    $bottom.Controls.AddRange(@($btnClose, $btnAddJob))
-    $hint = New-Ctl Label @{ Dock = 'Bottom'; Height = 44; AutoEllipsis = $true; ForeColor = $Script:C.Gray; Text = 'Проверяются открытые порты. Для подключения к базе отдельно нужны логин и пароль. Пример диапазона: 192.168.1.1-254.' }
+    $btnAct = New-Button $actionText 0 'primary'
+    $btnAct.Enabled = $false
+    $bottom.Controls.AddRange(@($btnClose, $btnAct))
+    $hint = New-Ctl Label @{ Dock = 'Bottom'; Height = 44; AutoEllipsis = $true; ForeColor = $Script:C.Gray; Text = $hintText }
     $f.Controls.Add($lv); $f.Controls.Add($hint); $f.Controls.Add($bottom); $f.Controls.Add($top)
     $f.CancelButton = $btnClose
     $btnClose.Add_Click({ $f.Close() })
-    $lv.Add_SelectedIndexChanged({ $btnAddJob.Enabled = ($lv.SelectedItems.Count -gt 0) })
+    $lv.Add_SelectedIndexChanged({ $btnAct.Enabled = ($lv.SelectedItems.Count -gt 0) })
     $state = @{ Busy = $false; Cancel = $false }
     $f.Add_FormClosing({ $state.Cancel = $true })
+    if ($isFtp) {
+        $btnAct.Add_Click({
+                $sel = $lv.SelectedItems
+                if ($sel.Count -eq 0) { return }
+                $row = $sel[0].Tag
+                if (-not $row) { return }
+                $Script:FtpScanResult = @{ Host = [string]$row.Ip; Port = [int]$row.Port }
+                $f.Close()
+            })
+    }
+    else {
+        $addJob = {
+            if ($lv.SelectedItems.Count -eq 0) { return }
+            $t = $lv.SelectedItems[0].Tag
+            $h = $t.Ip
+            if ($t.Name -and $t.Name -notmatch '^\d') { $h = ($t.Name -split '\.')[0] }
+            $tpl = switch ($t.Port) {
+                3306 { @{ Type = 'MySQL'; Host = $h; Port = 3306 } }
+                5432 { @{ Type = 'PostgreSQL'; Host = $h; Port = 5432 } }
+                1433 { @{ Type = 'MSSQL'; Host = $h } }
+                1541 { @{ Type = 'OneC'; BaseKind = 'Server'; Server = $h } }
+                default { @{ Type = 'File'; SourcePath = "\\$h\" } }
+            }
+            $f.Hide()
+            $j = Show-JobEditor -Job $null -Owner $main -Template $tpl
+            if ($j) {
+                [void]$Script:Config.Jobs.Add($j)
+                $saved = Save-Config -Quiet
+                Update-Header
+                Update-Overview
+                if ($saved) { Set-Status "Сервер «$h» добавлен в главный список баз. Проверьте подключение выбранной строки." $Script:C.Green }
+                else { Set-Status 'Задание создано, но настройки не удалось сохранить. Проверьте права на файл конфигурации.' $Script:C.Red }
+                $f.Close()
+            }
+            else { $f.Show() }
+        }
+        $btnAct.Add_Click($addJob)
+        $lv.Add_DoubleClick($addJob)
+    }
     $runScan = {
         if ($state.Busy) { $state.Cancel = $true; return }
         try { $ips = Expand-IpRange $tbRange.Text } catch { Show-Msg $_.Exception.Message 'Warning' 'OK' $f; return }
         $state.Busy = $true; $state.Cancel = $false
         $btnGo.Text = 'Остановить'
         $lv.Items.Clear()
+        if ($isFtp) { $btnAct.Enabled = $false }
         $targets = New-Object System.Collections.Generic.List[object]
-        foreach ($ip in $ips) { foreach ($port in $Script:ScanPorts.Keys) { $targets.Add(@($ip, [int]$port)) } }
+        if ($isFtp) {
+            foreach ($ip in $ips) { $targets.Add(@($ip, 21)) }
+        }
+        else {
+            foreach ($ip in $ips) { foreach ($port in $Script:ScanPorts.Keys) { $targets.Add(@($ip, [int]$port)) } }
+        }
         $batch = 200; $done = 0; $found = 0
         for ($s = 0; $s -lt $targets.Count -and -not $state.Cancel; $s += $batch) {
             $pend = @()
@@ -2246,58 +2356,68 @@ function Show-ScanDialog {
             foreach ($p in $pend) {
                 $ok = $false
                 try { $ok = ($p[3] -and $p[3].IsCompleted -and -not $p[3].IsFaulted -and $p[2].Connected) } catch { }
-                try { $p[2].Close() } catch { }
-                if ($ok) {
+                if ($isFtp) {
+                    if (-not $ok) { try { $p[2].Close() } catch { }; continue }
+                    # Порт открыт: читаем приветствие (FTP отвечает «220 ...» сразу),
+                    # затем закрываем соединение — настройки сервера не меняются.
+                    $banner = ''
+                    try {
+                        $p[2].ReceiveTimeout = 2000
+                        $stream = $p[2].GetStream()
+                        $buf = New-Object byte[] 256
+                        $n = $stream.Read($buf, 0, $buf.Length)
+                        if ($n -gt 0) {
+                            $banner = ([System.Text.Encoding]::ASCII.GetString($buf, 0, $n) -split "`r?`n")[0].Trim()
+                            if ($banner.Length -gt 80) { $banner = $banner.Substring(0, 80) }
+                        }
+                    } catch { $banner = '' }
+                    try { $p[2].Close() } catch { }
                     $found++
                     $name = ''
                     try { $name = [System.Net.Dns]::GetHostEntry($p[0]).HostName } catch { }
                     $it = New-Object System.Windows.Forms.ListViewItem([string]$p[0])
                     [void]$it.SubItems.Add($name)
                     [void]$it.SubItems.Add([string]$p[1])
-                    [void]$it.SubItems.Add([string]$Script:ScanPortNames[[int]$p[1]])
-                    $it.Tag = [pscustomobject]@{ Ip = [string]$p[0]; Name = $name; Port = [int]$p[1] }
+                    [void]$it.SubItems.Add($banner)
+                    $it.Tag = [pscustomobject]@{ Ip = [string]$p[0]; Port = [int]$p[1] }
                     [void]$lv.Items.Add($it)
+                }
+                else {
+                    try { $p[2].Close() } catch { }
+                    if ($ok) {
+                        $found++
+                        $name = ''
+                        try { $name = [System.Net.Dns]::GetHostEntry($p[0]).HostName } catch { }
+                        $it = New-Object System.Windows.Forms.ListViewItem([string]$p[0])
+                        [void]$it.SubItems.Add($name)
+                        [void]$it.SubItems.Add([string]$p[1])
+                        [void]$it.SubItems.Add([string]$Script:ScanPortNames[[int]$p[1]])
+                        $it.Tag = [pscustomobject]@{ Ip = [string]$p[0]; Name = $name; Port = [int]$p[1] }
+                        [void]$lv.Items.Add($it)
+                    }
                 }
             }
             $done += $pend.Count
-            $lblSt.Text = "Проверено адресов: $([Math]::Floor($done / $Script:ScanPorts.Count)) из $($ips.Count), найдено служб: $found"
+            if ($isFtp) { $lblSt.Text = "Проверено адресов: $done из $($ips.Count), найдено FTP-серверов: $found" }
+            else { $lblSt.Text = "Проверено адресов: $([Math]::Floor($done / $Script:ScanPorts.Count)) из $($ips.Count), найдено служб: $found" }
             [System.Windows.Forms.Application]::DoEvents()
         }
-        if ($state.Cancel) { $lblSt.Text += ' (остановлено)' } else { $lblSt.Text = "Готово. Проверено адресов: $($ips.Count), найдено служб: $found" + $(if ($found -eq 0) { '. Если сервер точно есть - возможно, порт закрыт брандмауэром.' } else { '' }) }
-        Set-ListViewBanding $lv
-        $Script:SelfTestLog.Add("[SCAN] range='$($tbRange.Text)' found=$found items=$((@($lv.Items | ForEach-Object { $_.Text + ':' + $_.SubItems[2].Text })) -join ',')")
+        if ($isFtp) {
+            Set-ListViewBanding $lv
+            if ($state.Cancel) { $lblSt.Text += ' (остановлено)' }
+            elseif ($found -eq 0) { $lblSt.Text = 'Готово. FTP-серверы (порт 21) не найдены. Проверьте диапазон или введите адрес вручную.' }
+            else { $lblSt.Text = "Готово. Найдено FTP-серверов: $found. Выберите строку и нажмите «Использовать выбранный»." }
+        }
+        else {
+            if ($state.Cancel) { $lblSt.Text += ' (остановлено)' } else { $lblSt.Text = "Готово. Проверено адресов: $($ips.Count), найдено служб: $found" + $(if ($found -eq 0) { '. Если сервер точно есть - возможно, порт закрыт брандмауэром.' } else { '' }) }
+            Set-ListViewBanding $lv
+            $Script:SelfTestLog.Add("[SCAN] range='$($tbRange.Text)' found=$found items=$((@($lv.Items | ForEach-Object { $_.Text + ':' + $_.SubItems[2].Text })) -join ',')")
+        }
         $state.Busy = $false
         $btnGo.Text = 'Искать'
     }
     $btnGo.Add_Click($runScan)
-    $addJob = {
-        if ($lv.SelectedItems.Count -eq 0) { return }
-        $t = $lv.SelectedItems[0].Tag
-        $h = $t.Ip
-        if ($t.Name -and $t.Name -notmatch '^\d') { $h = ($t.Name -split '\.')[0] }
-        $tpl = switch ($t.Port) {
-            3306 { @{ Type = 'MySQL'; Host = $h; Port = 3306 } }
-            5432 { @{ Type = 'PostgreSQL'; Host = $h; Port = 5432 } }
-            1433 { @{ Type = 'MSSQL'; Host = $h } }
-            1541 { @{ Type = 'OneC'; BaseKind = 'Server'; Server = $h } }
-            default { @{ Type = 'File'; SourcePath = "\\$h\" } }
-        }
-        $f.Hide()
-        $j = Show-JobEditor -Job $null -Owner $main -Template $tpl
-        if ($j) {
-            [void]$Script:Config.Jobs.Add($j)
-            $saved = Save-Config -Quiet
-            Update-Header
-            Update-Overview
-            if ($saved) { Set-Status "Сервер «$h» добавлен в главный список баз. Проверьте подключение выбранной строки." $Script:C.Green }
-            else { Set-Status 'Задание создано, но настройки не удалось сохранить. Проверьте права на файл конфигурации.' $Script:C.Red }
-            $f.Close()
-        }
-        else { $f.Show() }
-    }
-    $btnAddJob.Add_Click($addJob)
-    $lv.Add_DoubleClick($addJob)
-    if ($Script:SelfTest) {
+    if ($Script:SelfTest -and -not $isFtp) {
         $f.Show(); [System.Windows.Forms.Application]::DoEvents()
         $tbRange.Text = '127.0.0.1-3'
         & $runScan
@@ -2306,6 +2426,11 @@ function Show-ScanDialog {
         return
     }
     [void]$f.ShowDialog($main)
+    if ($isFtp) { return $Script:FtpScanResult }
+}
+
+function Show-ScanDialog {
+    Show-NetScanDialog -Mode Db
 }
 
 # ---------------------------------------------------------------------------
@@ -2316,8 +2441,9 @@ function Get-RunHistory([int]$Max = 200) {
     if (-not (Test-Path -LiteralPath $dir)) { return }
     $files = @(Get-ChildItem -LiteralPath $dir -Filter 'backup_*.log' -File | Where-Object { $_.Name -match '^backup_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.log$' } | Sort-Object Name -Descending | Select-Object -First $Max)
     $list = foreach ($fi in $files) {
-        $lines = Read-LogLines $fi.FullName
-        $head = ($lines | Select-Object -First 4) -join ' '
+        $edges = Read-LogEdges $fi.FullName
+        $head = @($edges.Head) -join ' '
+        $lines = @($edges.Tail)
         $code = -1; $errs = ''; $warns = ''
         for ($i = $lines.Count - 1; $i -ge 0 -and $i -ge $lines.Count - 60; $i--) {
             if ($lines[$i] -match 'Ошибок: (\d+), предупреждений: (\d+)\. Код выхода: (\d)') { $errs = $Matches[1]; $warns = $Matches[2]; $code = [int]$Matches[3]; break }
@@ -2740,7 +2866,7 @@ $fitOvCols = {
         $what = [int][Math]::Max(130, [Math]::Round($w * 0.20))
         $status = [int][Math]::Max(110, $w - $reserve - $name - $type - $machine - $what)
         $widths = @($reserve, $name, $type, $machine, $what, $status)
-        for ($ci = 0; $ci -lt [Math]::Min($lvOv.Columns.Count, $widths.Count); $ci++) { $lvOv.Columns[$ci].Width = $widths[$ci] }
+        for ($ci = 0; $ci -lt [Math]::Min($lvOv.Columns.Count, $widths.Count); $ci++) { if ($lvOv.Columns[$ci].Width -ne $widths[$ci]) { $lvOv.Columns[$ci].Width = $widths[$ci] } }
     } catch { try { Fit-ListViewLastColumn $lvOv } catch { } }
 }
 $lvOv.Add_Resize({ & $fitOvCols })
@@ -2947,7 +3073,7 @@ function Complete-DiscoveryScan {
         # при сбое оформления карточек найденные базы оставались невидимыми.
         $mainError = ''
         try { Update-MainList } catch { $mainError = $_.Exception.Message }
-        try { Update-Overview } catch { }
+        try { Update-Overview -NoList } catch { }
 
         if ($mainError) {
             Set-FoundStatus "Найдено баз: $n, но главный список не удалось обновить: $mainError" $Script:C.Red
@@ -2984,10 +3110,13 @@ function Get-FoundJobType([string]$Kind) {
     }
 }
 
-function Get-JobForFound($f) {
+function Get-JobForFound($f, $Jobs = $null) {
     $t = Get-FoundJobType ([string]$f.Kind)
     $path = ([string]$f.Path).TrimEnd('\', '/')
-    foreach ($j in @($Script:Config.Jobs)) {
+    # $Jobs — готовый пул (обычно задания одного типа) от Get-MainDbRows:
+    # перебор всех заданий на каждую найденную строку дорого на больших списках.
+    if ($null -eq $Jobs) { $Jobs = @($Script:Config.Jobs) }
+    foreach ($j in @($Jobs)) {
         if ([string]$j.Type -ne $t) { continue }
         if ($t -eq 'OneC') {
             if ([string]$j.BaseKind -eq 'Server') {
@@ -3175,6 +3304,16 @@ function Get-MainTypeTitle([string]$Kind) {
 function Get-MainDbRows {
     $rows = New-Object System.Collections.Generic.List[object]
     $used = New-Object System.Collections.Generic.List[object]
+    # Индекс заданий по типу: без него Get-JobForFound перебирает ВСЕ задания
+    # для каждой найденной строки (O(N×M)). На сотнях баз и заданий перерисовка
+    # главного списка на слабой машине заметно подвисает — с индексом проверка
+    # пропорциональна числу заданий нужного типа.
+    $jobsByType = @{}
+    foreach ($j in @($Script:Config.Jobs)) {
+        $jt = [string]$j.Type
+        if (-not $jobsByType.ContainsKey($jt)) { $jobsByType[$jt] = New-Object System.Collections.Generic.List[object] }
+        [void]$jobsByType[$jt].Add($j)
+    }
     # Каждая найденная запись строится изолированно. Раньше одна повреждённая
     # или неполная запись могла вызвать исключение и оборвать создание ВСЕГО
     # списка: обнаружение завершалось, а таблица оставалась пустой. Теперь
@@ -3182,7 +3321,10 @@ function Get-MainDbRows {
     foreach ($f in @($Script:FoundItems)) {
         if ($null -eq $f) { continue }
         try {
-            $j = Get-JobForFound $f
+            $ft = Get-FoundJobType ([string]$f.Kind)
+            $pool = @()
+            if ($jobsByType.ContainsKey($ft)) { $pool = $jobsByType[$ft] }
+            $j = Get-JobForFound $f $pool
             if ($j) { [void]$used.Add($j) }
             $status = [string]$f.Status
             if (-not $status) { $status = 'Найдена' }
@@ -3397,6 +3539,7 @@ function Invoke-SelectAllDbs([bool]$On) {
 }
 
 function Update-Overview {
+    param([switch]$NoList)
     $root = Get-BackupRoot
     $exists = Test-Path -LiteralPath $root
     $cardFolder.Value.Text = $root
@@ -3419,7 +3562,7 @@ function Update-Overview {
             $cardNext.Value.ForeColor = $Script:C.Amber
         }
     }
-    Update-MainList
+    if (-not $NoList) { Update-MainList }
 }
 
 # Контекстное меню связывает основные действия с конкретной выбранной базой.
@@ -3681,109 +3824,7 @@ $btnFtpTest.Add_Click({
 # без выбора. Используется из раздела «FTP / FTPS» и из мастера настройки.
 # ---------------------------------------------------------------------------
 function Show-FtpScanDialog {
-    $Script:FtpScanResult = $null
-    $f = New-Ctl Form @{ Text = 'Поиск FTP-серверов в сети'; Size = (Sz 780 480); MinimumSize = (Sz 640 360); StartPosition = 'CenterParent'; Font = $Script:FontMain; ShowInTaskbar = $false; MinimizeBox = $false }
-    # Поле диапазона и кнопка — в первой строке, пояснение — отдельно
-    # (та же раскладка, что в поиске баз данных: кнопка не выталкивается).
-    $top = New-Ctl TableLayoutPanel @{ Dock = 'Top'; Height = 84; ColumnCount = 1; RowCount = 2; Padding = (Pad 8 6 8 4) }
-    [void]$top.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    [void]$top.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 46)))
-    [void]$top.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    $topRow = New-Ctl FlowLayoutPanel @{ Dock = 'Fill'; WrapContents = $true; FlowDirection = 'LeftToRight'; Margin = (Pad 0 0 0 0) }
-    $tbRange = New-TextBox 260 (Get-LocalRange)
-    $btnGo = New-Button 'Искать' 0 'accent'
-    $lblSt = New-Ctl Label @{ Dock = 'Fill'; AutoSize = $false; AutoEllipsis = $true; Margin = (Pad 3 2 3 0); ForeColor = $Script:C.Gray; Text = 'Порт 21 (FTP). Для открытого сервера читается приветствие «220» — так видно, что это именно FTP-сервер.' }
-    $topRow.Controls.AddRange(@((New-Ctl Label @{ Text = 'Адреса:'; AutoSize = $true; Margin = (Pad 3 8 3 3) }), $tbRange, $btnGo))
-    $top.Controls.Add($topRow, 0, 0); $top.Controls.Add($lblSt, 0, 1)
-    $lv = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true; GridLines = $true; MultiSelect = $false; HideSelection = $false }
-    [void]$lv.Columns.Add('Адрес', 130); [void]$lv.Columns.Add('Имя компьютера', 230); [void]$lv.Columns.Add('Порт', 60); [void]$lv.Columns.Add('Приветствие сервера', 300)
-    Initialize-ListViewTheme $lv
-    $bottom = New-Ctl FlowLayoutPanel @{ Dock = 'Bottom'; Height = 58; FlowDirection = 'RightToLeft'; Padding = (Pad 8 6 8 0) }
-    $btnClose = New-Button 'Закрыть'
-    $btnUse = New-Button 'Использовать выбранный' 0 'primary'
-    $btnUse.Enabled = $false
-    $bottom.Controls.AddRange(@($btnClose, $btnUse))
-    $hint = New-Ctl Label @{ Dock = 'Bottom'; Height = 44; AutoEllipsis = $true; ForeColor = $Script:C.Gray; Text = 'Ищется только порт 21 в указанном диапазоне. После выбора адрес и порт подставятся в настройки FTP — останется ввести логин и пароль.' }
-    $f.Controls.Add($lv); $f.Controls.Add($hint); $f.Controls.Add($bottom); $f.Controls.Add($top)
-    $f.CancelButton = $btnClose
-    $btnClose.Add_Click({ $f.Close() })
-    $lv.Add_SelectedIndexChanged({ $btnUse.Enabled = ($lv.SelectedItems.Count -gt 0) })
-    $state = @{ Busy = $false; Cancel = $false }
-    $f.Add_FormClosing({ $state.Cancel = $true })
-    $btnUse.Add_Click({
-            $sel = $lv.SelectedItems
-            if ($sel.Count -eq 0) { return }
-            $row = $sel[0].Tag
-            if (-not $row) { return }
-            $Script:FtpScanResult = @{ Host = [string]$row.Ip; Port = [int]$row.Port }
-            $f.Close()
-        })
-    $runScan = {
-        if ($state.Busy) { $state.Cancel = $true; return }
-        try { $ips = Expand-IpRange $tbRange.Text } catch { Show-Msg $_.Exception.Message 'Warning' 'OK' $f; return }
-        $state.Busy = $true; $state.Cancel = $false
-        $btnGo.Text = 'Остановить'
-        $lv.Items.Clear()
-        $btnUse.Enabled = $false
-        $targets = New-Object System.Collections.Generic.List[object]
-        foreach ($ip in $ips) { $targets.Add(@($ip, 21)) }
-        $batch = 200; $done = 0; $found = 0
-        for ($s = 0; $s -lt $targets.Count -and -not $state.Cancel; $s += $batch) {
-            $pend = @()
-            foreach ($t in $targets.GetRange($s, [Math]::Min($batch, $targets.Count - $s))) {
-                $c = New-Object System.Net.Sockets.TcpClient
-                $task = $null
-                try { $task = $c.ConnectAsync($t[0], $t[1]) } catch { }
-                $pend += , @($t[0], [int]$t[1], $c, $task)
-            }
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            while ($sw.ElapsedMilliseconds -lt 600) {
-                [System.Windows.Forms.Application]::DoEvents()
-                if (@($pend | Where-Object { $_[3] -and -not $_[3].IsCompleted }).Count -eq 0) { break }
-                Start-Sleep -Milliseconds 30
-            }
-            foreach ($p in $pend) {
-                $ok = $false
-                try { $ok = ($p[3] -and $p[3].IsCompleted -and -not $p[3].IsFaulted -and $p[2].Connected) } catch { }
-                if (-not $ok) { try { $p[2].Close() } catch { }; continue }
-                # Порт открыт: читаем приветствие (FTP отвечает «220 ...» сразу),
-                # затем закрываем соединение — настройки сервера не меняются.
-                $banner = ''
-                try {
-                    $p[2].ReceiveTimeout = 2000
-                    $stream = $p[2].GetStream()
-                    $buf = New-Object byte[] 256
-                    $n = $stream.Read($buf, 0, $buf.Length)
-                    if ($n -gt 0) {
-                        $banner = ([System.Text.Encoding]::ASCII.GetString($buf, 0, $n) -split "`r?`n")[0].Trim()
-                        if ($banner.Length -gt 80) { $banner = $banner.Substring(0, 80) }
-                    }
-                } catch { $banner = '' }
-                try { $p[2].Close() } catch { }
-                $found++
-                $name = ''
-                try { $name = [System.Net.Dns]::GetHostEntry($p[0]).HostName } catch { }
-                $it = New-Object System.Windows.Forms.ListViewItem([string]$p[0])
-                [void]$it.SubItems.Add($name)
-                [void]$it.SubItems.Add([string]$p[1])
-                [void]$it.SubItems.Add($banner)
-                $it.Tag = [pscustomobject]@{ Ip = [string]$p[0]; Port = [int]$p[1] }
-                [void]$lv.Items.Add($it)
-            }
-            $done += $pend.Count
-            $lblSt.Text = "Проверено адресов: $done из $($ips.Count), найдено FTP-серверов: $found"
-            [System.Windows.Forms.Application]::DoEvents()
-        }
-        Set-ListViewBanding $lv
-        if ($state.Cancel) { $lblSt.Text += ' (остановлено)' }
-        elseif ($found -eq 0) { $lblSt.Text = 'Готово. FTP-серверы (порт 21) не найдены. Проверьте диапазон или введите адрес вручную.' }
-        else { $lblSt.Text = "Готово. Найдено FTP-серверов: $found. Выберите строку и нажмите «Использовать выбранный»." }
-        $state.Busy = $false
-        $btnGo.Text = 'Искать'
-    }
-    $btnGo.Add_Click($runScan)
-    [void]$f.ShowDialog($main)
-    return $Script:FtpScanResult
+    return Show-NetScanDialog -Mode Ftp
 }
 
 $btnFtpFind.Add_Click({
@@ -5338,7 +5379,7 @@ $main.Add_Shown({
         # фоновое сканирование. Главное окно к этому моменту уже открыто.
         try { $Script:FoundItems = @(Read-DiscoveryCache) } catch { }
         try { Update-MainList } catch { $Script:SelfTestLog.Add("[MAINLIST] $($_.Exception.Message)") }
-        try { Update-Overview } catch { $Script:SelfTestLog.Add("[OVERVIEW] $($_.Exception.Message)") }
+        try { Update-Overview -NoList } catch { $Script:SelfTestLog.Add("[OVERVIEW] $($_.Exception.Message)") }
         if ((Get-BoolOr $Script:Config.AutoDiscover $true) -and -not $Script:SelfTest) {
             $mode = 'Full'
             if (@($Script:FoundItems).Count -gt 0) { $mode = 'Quick' }

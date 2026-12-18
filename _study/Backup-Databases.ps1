@@ -135,6 +135,7 @@ $Script:Utf8Bom      = New-Object System.Text.UTF8Encoding($true)
 $Script:Utf8NoBom    = New-Object System.Text.UTF8Encoding($false)
 $Script:LogFile      = $null
 $Script:ErrLogFile   = $null
+$Script:LogWriter    = $null
 $Script:LogBuffer    = New-Object System.Collections.Generic.List[string]
 $Script:ErrorCount   = 0
 $Script:WarnCount    = 0
@@ -240,7 +241,15 @@ function Write-Log {
 
     if ($Script:LogFile) {
         try {
-            [System.IO.File]::AppendAllText($Script:LogFile, $line + "`r`n", $Script:Utf8Bom)
+            # Писатель держится открытым весь запуск: прежний AppendAllText
+            # открывал и закрывал файл на КАЖДУЮ строку, а лог пишется часто
+            # (DEBUG на каждом файле) — на слабых машинах это лишняя работа.
+            # FileShare.Read даёт окну журнала читать лог во время записи.
+            if ($null -eq $Script:LogWriter) {
+                $Script:LogWriter = New-Object System.IO.StreamWriter($Script:LogFile, $true, $Script:Utf8Bom)
+                $Script:LogWriter.AutoFlush = $true
+            }
+            $Script:LogWriter.WriteLine($line)
             if ($Level -eq 'WARN' -or $Level -eq 'ERROR') {
                 [System.IO.File]::AppendAllText($Script:ErrLogFile, $line + "`r`n", $Script:Utf8Bom)
             }
@@ -1310,6 +1319,16 @@ function Get-MySqlTlsOptionLine([string]$ClientVersion) {
     return "ssl-mode=REQUIRED`r`n"
 }
 
+function Get-MySqlClientVer([string]$mysql) {
+    # Версия клиента нужна и в бэкапе, и в восстановлении: от неё зависит
+    # TLS-строка конфига и сверка семейства mysql/mysqldump.
+    $r = Invoke-External -FilePath $mysql -Arguments @('--version') -TimeoutSec 30
+    if ($r.ExitCode -ne 0) { Assert-ExternalOk $r 'mysql --version' }
+    $ver = ($r.StdOut + ' ' + $r.StdErr).Trim()
+    if (-not $ver) { throw 'mysql --version не вернул сведения о версии.' }
+    return $ver
+}
+
 function Invoke-MySqlJob($Job, [string]$RunDir, $JobResult) {
     $hint = 'Установите MySQL Shell/Server или MariaDB клиент (нужны mysql.exe и mysqldump.exe).'
     $mysql = Get-RequiredTool 'mysql' $hint
@@ -1323,10 +1342,7 @@ function Invoke-MySqlJob($Job, [string]$RunDir, $JobResult) {
     $dumpVer = ($ver.StdOut + ' ' + $ver.StdErr).Trim()
     if (-not $dumpVer) { throw 'mysqldump --version не вернул сведения о версии.' }
     Write-Log "  Версия mysqldump: $dumpVer" DEBUG
-    $mysqlVerResult = Invoke-External -FilePath $mysql -Arguments @('--version') -TimeoutSec 30
-    if ($mysqlVerResult.ExitCode -ne 0) { Assert-ExternalOk $mysqlVerResult 'mysql --version' }
-    $mysqlClientVer = ($mysqlVerResult.StdOut + ' ' + $mysqlVerResult.StdErr).Trim()
-    if (-not $mysqlClientVer) { throw 'mysql --version не вернул сведения о версии.' }
+    $mysqlClientVer = Get-MySqlClientVer $mysql
     Write-Log "  Версия mysql: $mysqlClientVer" DEBUG
     $isMariaDbDump = $dumpVer -match '(?i)MariaDB'
     $isMariaDbClient = $mysqlClientVer -match '(?i)MariaDB'
@@ -1790,15 +1806,21 @@ function Invoke-OneCDesigner([string]$Exe, [string[]]$Arguments, [string]$What, 
     } finally { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }
 }
 
+function Test-OneCFileBase([string]$path) {
+    # Файловая база 1С: доступность общего пути (SMB) и сам 1Cv8.1CD
+    # одинаково проверяются в режиме «копия файла» и в обычной выгрузке.
+    if ($path -match '^\\\\([^\\]+)\\' -and -not (Test-LocalHost $Matches[1])) { Test-RemoteHost -HostName $Matches[1] -Port 445 -What 'общие папки SMB' }
+    if (-not (Test-Path -LiteralPath $path -PathType Container)) { throw "Папка базы 1С недоступна: '$path'" }
+    if (-not (Test-Path -LiteralPath (Join-Path $path '1Cv8.1CD') -PathType Leaf)) { throw "В папке '$path' нет файла 1Cv8.1CD - это не файловая база 1С" }
+}
+
 function Invoke-OneCJob($Job, [string]$RunDir, $JobResult) {
     $timeout = [int](Get-Opt $Job 'TimeoutSec' 14400)
     $kind = ([string](Get-Opt $Job 'BaseKind' 'File')).ToLowerInvariant()
     $mode = ([string](Get-Opt $Job 'OneCMode' 'dt')).ToLowerInvariant()
     if ($kind -ne 'server' -and $mode -eq 'copy') {
         $path = ([string]$Job.BasePath).TrimEnd('\')
-        if ($path -match '^\\\\([^\\]+)\\' -and -not (Test-LocalHost $Matches[1])) { Test-RemoteHost -HostName $Matches[1] -Port 445 -What 'общие папки SMB' }
-        if (-not (Test-Path -LiteralPath $path -PathType Container)) { throw "Папка базы 1С недоступна: '$path'" }
-        if (-not (Test-Path -LiteralPath (Join-Path $path '1Cv8.1CD') -PathType Leaf)) { throw "В папке '$path' нет файла 1Cv8.1CD - это не файловая база 1С" }
+        Test-OneCFileBase $path
         Write-Log "  Файловая база найдена: $path (режим: копия файла 1Cv8.1CD, платформа 1С не нужна)" OK
         Invoke-OneCFileCopy $Job $path $RunDir $JobResult
         return
@@ -1814,9 +1836,7 @@ function Invoke-OneCJob($Job, [string]$RunDir, $JobResult) {
         $label = "$srv\$($Job.Ref)"
     } else {
         $path = ([string]$Job.BasePath).TrimEnd('\')
-        if ($path -match '^\\\\([^\\]+)\\' -and -not (Test-LocalHost $Matches[1])) { Test-RemoteHost -HostName $Matches[1] -Port 445 -What 'общие папки SMB' }
-        if (-not (Test-Path -LiteralPath $path -PathType Container)) { throw "Папка базы 1С недоступна: '$path'" }
-        if (-not (Test-Path -LiteralPath (Join-Path $path '1Cv8.1CD') -PathType Leaf)) { throw "В папке '$path' нет файла 1Cv8.1CD - это не файловая база 1С" }
+        Test-OneCFileBase $path
         Write-Log "  Файловая база найдена: $path" OK
         $label = $path
     }
@@ -2720,10 +2740,7 @@ function Get-RestoreName([string]$Name, [int]$Count) {
 
 function Restore-MySql($Job, [string]$Dir, $Items, $Res) {
     $mysql = Get-RequiredTool 'mysql' 'Установите клиент MySQL/MariaDB (mysql.exe).'
-    $mysqlVerResult = Invoke-External -FilePath $mysql -Arguments @('--version') -TimeoutSec 30
-    if ($mysqlVerResult.ExitCode -ne 0) { Assert-ExternalOk $mysqlVerResult 'mysql --version' }
-    $mysqlClientVer = ($mysqlVerResult.StdOut + ' ' + $mysqlVerResult.StdErr).Trim()
-    if (-not $mysqlClientVer) { throw 'mysql --version не вернул сведения о версии.' }
+    $mysqlClientVer = Get-MySqlClientVer $mysql
     $port = [int](Get-Opt $Job 'Port' 3306)
     $hostName = [string]$Job.Host
     $timeout = [int](Get-Opt $Job 'TimeoutSec' 14400)
@@ -4770,4 +4787,7 @@ try {
         $mutex.Dispose()
     }
 }
+# Закрываем писатель лога перед завершением (AutoFlush и так записал
+# строки, это просто аккуратное освобождение файла).
+try { if ($Script:LogWriter) { $Script:LogWriter.Dispose(); $Script:LogWriter = $null } } catch { }
 exit $Script:ExitCode
