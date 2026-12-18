@@ -15,6 +15,14 @@ param(
     [string]$SelfTest = ''
 )
 
+# Карта файла (основные блоки, сверху вниз):
+#   тема и элементы управления -> конфигурация -> каркас окна и журнал
+#   выполнения -> список заданий -> обнаружение баз (Discovery) -> сетевой
+#   поиск (базы и FTP) -> редактор задания -> разделы настроек (главный
+#   экран, FTP, облако, папка, уведомления, расписание, восстановление,
+#   журнал) -> трей и Планировщик -> мастер первой настройки.
+# Границы разделов помечены «# ==== ... ====\".
+
 $ErrorActionPreference = 'Stop'
 
 # Любая ошибка при запуске показывается в окне и сохраняется в файл - чтобы программа не «пропадала молча»
@@ -3577,7 +3585,10 @@ $chkFtp = New-Check 'Выгружать копии и отчёты на FTP-се
 $chkFtp.Font = $Script:FontBold
 $rFtpOn = Add-Row $ftpGrid 'Выгрузка на FTP' $chkFtp 'Копии всегда сохраняются на этом компьютере. FTP - вторая копия на случай поломки диска, вируса-шифровальщика и т.п.' -Bold
 $tbFtpHost = New-TextBox 380
-$rFtpHost = Add-Row $ftpGrid 'Адрес сервера' $tbFtpHost 'Например ftp.example.com или 192.168.1.5 (без ftp://).'
+$btnFtpFind = New-Button 'Найти в сети...'
+# Адрес можно не вводить руками: кнопка сканирует локальную сеть на FTP
+# (порт 21) и подставляет найденный сервер в поля настроек.
+$rFtpHost = Add-Row $ftpGrid 'Адрес сервера' (New-Line @($tbFtpHost, $btnFtpFind)) 'Например ftp.example.com или 192.168.1.5 (без ftp://). Кнопка «Найти в сети...» сама найдёт FTP-серверы в локальной сети.'
 $numFtpPort = New-Number 1 65535 21
 $rFtpPort = Add-Row $ftpGrid 'Порт' $numFtpPort 'Обычно 21.'
 $tbFtpUser = New-TextBox 300
@@ -3662,6 +3673,127 @@ $btnFtpTest.Add_Click({
         if (-not $x.Host -or -not $x.User) { Show-Msg 'Заполните адрес сервера и логин.' 'Warning' 'OK' $main; return }
         Save-Config -Quiet
         [void](Invoke-BackendUi -ExtraArgs @('-TestOnly', '-FtpOnly') -Title 'Проверка подключения к FTP' -IsTest $true -Owner $main -ShotName 'test-ftp')
+    })
+
+# ---------------------------------------------------------------------------
+# Поиск FTP-серверов в локальной сети (порт 21) с чтением приветствия.
+# Возвращает @{ Host; Port } выбранного сервера или $null, если закрыто
+# без выбора. Используется из раздела «FTP / FTPS» и из мастера настройки.
+# ---------------------------------------------------------------------------
+function Show-FtpScanDialog {
+    $Script:FtpScanResult = $null
+    $f = New-Ctl Form @{ Text = 'Поиск FTP-серверов в сети'; Size = (Sz 780 480); MinimumSize = (Sz 640 360); StartPosition = 'CenterParent'; Font = $Script:FontMain; ShowInTaskbar = $false; MinimizeBox = $false }
+    # Поле диапазона и кнопка — в первой строке, пояснение — отдельно
+    # (та же раскладка, что в поиске баз данных: кнопка не выталкивается).
+    $top = New-Ctl TableLayoutPanel @{ Dock = 'Top'; Height = 84; ColumnCount = 1; RowCount = 2; Padding = (Pad 8 6 8 4) }
+    [void]$top.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$top.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 46)))
+    [void]$top.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    $topRow = New-Ctl FlowLayoutPanel @{ Dock = 'Fill'; WrapContents = $true; FlowDirection = 'LeftToRight'; Margin = (Pad 0 0 0 0) }
+    $tbRange = New-TextBox 260 (Get-LocalRange)
+    $btnGo = New-Button 'Искать' 0 'accent'
+    $lblSt = New-Ctl Label @{ Dock = 'Fill'; AutoSize = $false; AutoEllipsis = $true; Margin = (Pad 3 2 3 0); ForeColor = $Script:C.Gray; Text = 'Порт 21 (FTP). Для открытого сервера читается приветствие «220» — так видно, что это именно FTP-сервер.' }
+    $topRow.Controls.AddRange(@((New-Ctl Label @{ Text = 'Адреса:'; AutoSize = $true; Margin = (Pad 3 8 3 3) }), $tbRange, $btnGo))
+    $top.Controls.Add($topRow, 0, 0); $top.Controls.Add($lblSt, 0, 1)
+    $lv = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true; GridLines = $true; MultiSelect = $false; HideSelection = $false }
+    [void]$lv.Columns.Add('Адрес', 130); [void]$lv.Columns.Add('Имя компьютера', 230); [void]$lv.Columns.Add('Порт', 60); [void]$lv.Columns.Add('Приветствие сервера', 300)
+    Initialize-ListViewTheme $lv
+    $bottom = New-Ctl FlowLayoutPanel @{ Dock = 'Bottom'; Height = 58; FlowDirection = 'RightToLeft'; Padding = (Pad 8 6 8 0) }
+    $btnClose = New-Button 'Закрыть'
+    $btnUse = New-Button 'Использовать выбранный' 0 'primary'
+    $btnUse.Enabled = $false
+    $bottom.Controls.AddRange(@($btnClose, $btnUse))
+    $hint = New-Ctl Label @{ Dock = 'Bottom'; Height = 44; AutoEllipsis = $true; ForeColor = $Script:C.Gray; Text = 'Ищется только порт 21 в указанном диапазоне. После выбора адрес и порт подставятся в настройки FTP — останется ввести логин и пароль.' }
+    $f.Controls.Add($lv); $f.Controls.Add($hint); $f.Controls.Add($bottom); $f.Controls.Add($top)
+    $f.CancelButton = $btnClose
+    $btnClose.Add_Click({ $f.Close() })
+    $lv.Add_SelectedIndexChanged({ $btnUse.Enabled = ($lv.SelectedItems.Count -gt 0) })
+    $state = @{ Busy = $false; Cancel = $false }
+    $f.Add_FormClosing({ $state.Cancel = $true })
+    $btnUse.Add_Click({
+            $sel = $lv.SelectedItems
+            if ($sel.Count -eq 0) { return }
+            $row = $sel[0].Tag
+            if (-not $row) { return }
+            $Script:FtpScanResult = @{ Host = [string]$row.Ip; Port = [int]$row.Port }
+            $f.Close()
+        })
+    $runScan = {
+        if ($state.Busy) { $state.Cancel = $true; return }
+        try { $ips = Expand-IpRange $tbRange.Text } catch { Show-Msg $_.Exception.Message 'Warning' 'OK' $f; return }
+        $state.Busy = $true; $state.Cancel = $false
+        $btnGo.Text = 'Остановить'
+        $lv.Items.Clear()
+        $btnUse.Enabled = $false
+        $targets = New-Object System.Collections.Generic.List[object]
+        foreach ($ip in $ips) { $targets.Add(@($ip, 21)) }
+        $batch = 200; $done = 0; $found = 0
+        for ($s = 0; $s -lt $targets.Count -and -not $state.Cancel; $s += $batch) {
+            $pend = @()
+            foreach ($t in $targets.GetRange($s, [Math]::Min($batch, $targets.Count - $s))) {
+                $c = New-Object System.Net.Sockets.TcpClient
+                $task = $null
+                try { $task = $c.ConnectAsync($t[0], $t[1]) } catch { }
+                $pend += , @($t[0], [int]$t[1], $c, $task)
+            }
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($sw.ElapsedMilliseconds -lt 600) {
+                [System.Windows.Forms.Application]::DoEvents()
+                if (@($pend | Where-Object { $_[3] -and -not $_[3].IsCompleted }).Count -eq 0) { break }
+                Start-Sleep -Milliseconds 30
+            }
+            foreach ($p in $pend) {
+                $ok = $false
+                try { $ok = ($p[3] -and $p[3].IsCompleted -and -not $p[3].IsFaulted -and $p[2].Connected) } catch { }
+                if (-not $ok) { try { $p[2].Close() } catch { }; continue }
+                # Порт открыт: читаем приветствие (FTP отвечает «220 ...» сразу),
+                # затем закрываем соединение — настройки сервера не меняются.
+                $banner = ''
+                try {
+                    $p[2].ReceiveTimeout = 2000
+                    $stream = $p[2].GetStream()
+                    $buf = New-Object byte[] 256
+                    $n = $stream.Read($buf, 0, $buf.Length)
+                    if ($n -gt 0) {
+                        $banner = ([System.Text.Encoding]::ASCII.GetString($buf, 0, $n) -split "`r?`n")[0].Trim()
+                        if ($banner.Length -gt 80) { $banner = $banner.Substring(0, 80) }
+                    }
+                } catch { $banner = '' }
+                try { $p[2].Close() } catch { }
+                $found++
+                $name = ''
+                try { $name = [System.Net.Dns]::GetHostEntry($p[0]).HostName } catch { }
+                $it = New-Object System.Windows.Forms.ListViewItem([string]$p[0])
+                [void]$it.SubItems.Add($name)
+                [void]$it.SubItems.Add([string]$p[1])
+                [void]$it.SubItems.Add($banner)
+                $it.Tag = [pscustomobject]@{ Ip = [string]$p[0]; Port = [int]$p[1] }
+                [void]$lv.Items.Add($it)
+            }
+            $done += $pend.Count
+            $lblSt.Text = "Проверено адресов: $done из $($ips.Count), найдено FTP-серверов: $found"
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+        Set-ListViewBanding $lv
+        if ($state.Cancel) { $lblSt.Text += ' (остановлено)' }
+        elseif ($found -eq 0) { $lblSt.Text = 'Готово. FTP-серверы (порт 21) не найдены. Проверьте диапазон или введите адрес вручную.' }
+        else { $lblSt.Text = "Готово. Найдено FTP-серверов: $found. Выберите строку и нажмите «Использовать выбранный»." }
+        $state.Busy = $false
+        $btnGo.Text = 'Искать'
+    }
+    $btnGo.Add_Click($runScan)
+    [void]$f.ShowDialog($main)
+    return $Script:FtpScanResult
+}
+
+$btnFtpFind.Add_Click({
+        $sel = Show-FtpScanDialog
+        if ($sel) {
+            $tbFtpHost.Text = [string]$sel.Host
+            $numFtpPort.Value = [Math]::Min(65535, [Math]::Max(1, [int]$sel.Port))
+            $rFtpHost.Hint.Text = "Найдено в сети и подставлено: $($sel.Host):$($sel.Port). Осталось ввести логин и пароль."
+            $rFtpHost.Hint.ForeColor = $Script:C.Green
+        }
     })
 
 # ===========================================================================
@@ -5068,11 +5200,127 @@ function Start-FirstRunWizard {
     [void]$f.ShowDialog($main)
     if ($Script:WizResult) {
         Write-StorageTab
+        # Шаг 2: FTP-сервер (необязательно). Базы данных при этом ищутся
+        # автоматически в фоне — это не зависит от мастера.
+        $ftpStep = Show-FirstRunFtpStep
         Show-Page $tabOverview
-        Set-Status 'Папка для копий сохранена. Теперь добавьте базу на главном экране.' $Script:C.Green
+        if ($ftpStep -eq 'saved') {
+            Set-Status 'Папка и FTP сохранены. Базы данных ищутся автоматически — они появятся на главном экране.' $Script:C.Green
+        } else {
+            Set-Status 'Папка сохранена, FTP не настроен (настроить позже: раздел «FTP / FTPS»). Базы данных ищутся автоматически — они появятся на главном экране.' $Script:C.Green
+        }
     } else {
         Set-Status 'Первая настройка не завершена: папку для копий можно выбрать в разделе «Папка и хранение копий».' $Script:C.Amber
     }
+}
+
+# ===========================================================================
+# Шаг 2 мастера первой настройки: FTP-сервер (необязательно).
+# Адрес можно найти в сети (Show-FtpScanDialog), логин и пароль вводит
+# пользователь — секреты автоматически не подтягиваются.
+# Возвращает 'saved' (FTP настроен) или 'skipped' (FTP выключен).
+# ===========================================================================
+function Show-FirstRunFtpStep {
+    $Script:WizFtpResult = 'skipped'
+    $f = New-Ctl Form @{ Text = 'Первая настройка — шаг 2 из 2'; ClientSize = (Sz 700 360); StartPosition = 'CenterParent'; FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false; Font = $Script:FontMain; BackColor = $Script:C.Page; Padding = (Pad 18 14 18 12); ShowInTaskbar = $false }
+    $grid = New-Ctl TableLayoutPanel @{ Dock = 'Fill'; ColumnCount = 1; RowCount = 6 }
+    [void]$grid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    foreach ($i in 1..6) { [void]$grid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize))) }
+    $lblT = New-Ctl Label @{ Text = 'FTP-сервер для второй копии (можно пропустить)'; Font = $Script:FontBig; AutoSize = $true; ForeColor = $Script:C.Navy; Margin = (Pad 0 0 0 8) }
+    $lblI = New-Ctl Label @{ Text = 'Базы данных программа ищет сама — они появятся на главном экране. Здесь настройте выгрузку копий на FTP: нажмите «Найти в сети...» или введите адрес, затем укажите логин и пароль. Пароль автоматически не подтягивается — введите его сами.'; AutoSize = $true; MaximumSize = (Sz 640 0); ForeColor = $Script:C.Text; Margin = (Pad 0 0 0 12) }
+    $tbWizFtpHost = New-TextBox 230
+    $numWizFtpPort = New-Number 1 65535 21 70
+    $btnWizFtpFind = New-Button 'Найти в сети...'
+    $lineHost = New-Line @($btnWizFtpFind, (New-Ctl Label @{ Text = 'Адрес:'; AutoSize = $true; Margin = (Pad 10 6 4 0) }), $tbWizFtpHost, (New-Ctl Label @{ Text = 'Порт:'; AutoSize = $true; Margin = (Pad 8 6 4 0) }), $numWizFtpPort)
+    $tbWizFtpUser = New-TextBox 150
+    $tbWizFtpPass = New-PasswordBox
+    $lineCreds = New-Line @((New-Ctl Label @{ Text = 'Логин:'; AutoSize = $true; Margin = (Pad 2 6 4 0) }), $tbWizFtpUser, (New-Ctl Label @{ Text = 'Пароль:'; AutoSize = $true; Margin = (Pad 8 6 4 0) }), $tbWizFtpPass)
+    $lblWizFtpSt = New-Ctl Label @{ Text = 'Сервер не выбран — введите адрес вручную, найдите в сети или нажмите «Пропустить».'; AutoSize = $true; MaximumSize = (Sz 640 0); ForeColor = $Script:C.Gray; Margin = (Pad 0 8 0 8) }
+    $wizFtpBtns = New-Ctl FlowLayoutPanel @{ AutoSize = $true; AutoSizeMode = 'GrowAndShrink'; FlowDirection = 'RightToLeft'; Dock = 'Fill' }
+    $btnWizFtpDone = New-Button 'Готово' 0 'primary'
+    $btnWizFtpTest = New-Button 'Проверить подключение'
+    $btnWizFtpSkip = New-Button 'Пропустить'
+    # Порядок добавления при потоке справа налево: Готово окажется справа.
+    $wizFtpBtns.Controls.AddRange(@($btnWizFtpDone, $btnWizFtpTest, $btnWizFtpSkip))
+    $grid.Controls.Add($lblT, 0, 0); $grid.Controls.Add($lblI, 0, 1); $grid.Controls.Add($lineHost, 0, 2); $grid.Controls.Add($lineCreds, 0, 3); $grid.Controls.Add($lblWizFtpSt, 0, 4); $grid.Controls.Add($wizFtpBtns, 0, 5)
+    $f.Controls.Add($grid)
+    $f.CancelButton = $btnWizFtpSkip
+
+    $btnWizFtpFind.Add_Click({
+            $sel = Show-FtpScanDialog
+            if ($sel) {
+                $tbWizFtpHost.Text = [string]$sel.Host
+                $numWizFtpPort.Value = [Math]::Min(65535, [Math]::Max(1, [int]$sel.Port))
+                $lblWizFtpSt.Text = "Найден FTP-сервер: $($sel.Host):$($sel.Port). Укажите логин и пароль."
+                $lblWizFtpSt.ForeColor = $Script:C.Green
+            }
+        })
+
+    # Общая запись полей мастера в конфиг; пароль шифруется сразу (DPAPI).
+    $writeWizFtp = {
+        $x = $Script:Config.Ftp
+        $x['Host'] = ($tbWizFtpHost.Text.Trim() -replace '^(ftps?://)', '').TrimEnd('/')
+        $x['Port'] = [int]$numWizFtpPort.Value
+        $x['User'] = $tbWizFtpUser.Text.Trim()
+        if ($tbWizFtpPass.Text) { $x['Password'] = Protect-Secret $tbWizFtpPass.Text; $tbWizFtpPass.Text = '' }
+        if (-not $x['RemoteDir']) { $x['RemoteDir'] = '/backups' }
+    }
+
+    $btnWizFtpTest.Add_Click({
+            if (-not $tbWizFtpHost.Text.Trim() -or -not $tbWizFtpUser.Text.Trim()) {
+                $lblWizFtpSt.Text = 'Заполните адрес сервера и логин, чтобы проверить подключение.'
+                $lblWizFtpSt.ForeColor = $Script:C.Amber
+                return
+            }
+            & $writeWizFtp
+            $Script:Config.Ftp['Enabled'] = $true
+            if (-not (Save-Config -Quiet)) {
+                $lblWizFtpSt.Text = "Не удалось сохранить настройки: $($Script:LastSaveError)"
+                $lblWizFtpSt.ForeColor = $Script:C.Red
+                return
+            }
+            $code = Invoke-BackendUi -ExtraArgs @('-TestOnly', '-FtpOnly') -Title 'Проверка подключения к FTP' -IsTest $true -Owner $f -ShotName 'test-ftp-wizard'
+            if ($code -ge 0 -and $code -le 1) {
+                $lblWizFtpSt.Text = 'Подключение работает. Нажмите «Готово», чтобы сохранить настройки.'
+                $lblWizFtpSt.ForeColor = $Script:C.Green
+            } else {
+                $lblWizFtpSt.Text = 'Подключение не прошло — причина в журнале. Исправьте данные или нажмите «Пропустить».'
+                $lblWizFtpSt.ForeColor = $Script:C.Red
+            }
+        })
+    $btnWizFtpSkip.Add_Click({
+            $Script:Config.Ftp['Enabled'] = $false
+            try { Save-Config -Quiet } catch { }
+            $Script:WizFtpResult = 'skipped'
+            $f.Close()
+        })
+    $btnWizFtpDone.Add_Click({
+            $ftpHost = $tbWizFtpHost.Text.Trim()
+            if (-not $ftpHost) {
+                # Пустой адрес = FTP не нужен
+                $Script:Config.Ftp['Enabled'] = $false
+                try { Save-Config -Quiet } catch { }
+                $Script:WizFtpResult = 'skipped'
+                $f.Close()
+                return
+            }
+            if (-not $tbWizFtpUser.Text.Trim()) {
+                $lblWizFtpSt.Text = 'Укажите логин от FTP-сервера или нажмите «Пропустить».'
+                $lblWizFtpSt.ForeColor = $Script:C.Amber
+                return
+            }
+            & $writeWizFtp
+            $Script:Config.Ftp['Enabled'] = $true
+            if (-not (Save-Config -Quiet)) {
+                $lblWizFtpSt.Text = "Настройки не сохранены: $($Script:LastSaveError)"
+                $lblWizFtpSt.ForeColor = $Script:C.Red
+                return
+            }
+            $Script:WizFtpResult = 'saved'
+            $f.Close()
+        })
+    [void]$f.ShowDialog($main)
+    return $Script:WizFtpResult
 }
 
 $main.Add_Shown({

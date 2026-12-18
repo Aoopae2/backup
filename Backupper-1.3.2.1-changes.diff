@@ -1,6 +1,6 @@
 --- a/Backup-Databases.ps1
 +++ b/Backup-Databases.ps1
-@@ -96,7 +96,11 @@
+@@ -96,7 +96,19 @@
  $ErrorActionPreference = 'Stop'
  $ProgressPreference = 'SilentlyContinue'
  
@@ -10,10 +10,183 @@
 +# пересчёт колонок после заполнения списка, две оптимизации. Отличается от
 +# исходной 1.3.2 по номеру в логах, описи копии (_manifest.json) и UserAgent.
 +$Script:Version = '1.3.2.1'
++
++# Карта файла (основные блоки, сверху вниз):
++#   журнал и секреты -> чтение конфига -> запуск утилит -> загрузка конфига
++#   -> хранилище и временная папка -> FTP -> создание копий по типам СУБД
++#   -> архивы и ротация -> цикл задания -> вторая копия -> уведомления
++#   -> восстановление -> шифрование .enc -> облако/SFTP -> дифференциалы
++#   -> история и сводки -> 1С (rac, сеансы) -> итоги и коды выхода.
++# Границы блоков помечены разделителями «# ---- ... ----».
  
  # ---------------------------------------------------------------------------
  # Режим шифрования пароля
-@@ -4159,11 +4163,42 @@
+@@ -162,6 +174,10 @@
+ # Секреты (пароли, токены), которые программа расшифровала в этом запуске. Любая строка лога и
+ # сообщения об ошибке проходит через Hide-Secrets, поэтому пароль не попадает в журнал, даже если
+ # его вернула внешняя утилита или он оказался в тексте исключения.
++# ---------------------------------------------------------------------------
++# Журнал, маскировка секретов и атомарная запись файлов
++# ---------------------------------------------------------------------------
++
+ function Register-Secret([string]$Value) {
+     if ([string]::IsNullOrEmpty($Value) -or $Value.Length -lt 4) { return }
+     foreach ($v in @($Value, [Uri]::EscapeDataString($Value))) {
+@@ -322,6 +338,10 @@
+ # ---------------------------------------------------------------------------
+ # Вспомогательные функции
+ # ---------------------------------------------------------------------------
++# ---------------------------------------------------------------------------
++# Чтение конфигурации и служебные преобразования (имена, размеры, даты)
++# ---------------------------------------------------------------------------
++
+ function Get-Opt {
+     param($Obj, [string]$Name, $Default = $null)
+     if ($null -ne $Obj -and $null -ne $Obj.PSObject.Properties[$Name]) {
+@@ -458,6 +478,10 @@
+     return '"' + $escaped + '"'
+ }
+ 
++# ---------------------------------------------------------------------------
++# Запуск и поиск внешних утилит (mysqldump, pg_dump, sqlcmd, 7z, rac...)
++# ---------------------------------------------------------------------------
++
+ function Invoke-External {
+     param(
+         [Parameter(Mandatory)][string]$FilePath,
+@@ -720,6 +744,10 @@
+     return (Join-Path $desktop (Get-SafeName $rootName))
+ }
+ 
++# ---------------------------------------------------------------------------
++# Загрузка и проверка конфигурации (backup-config.json)
++# ---------------------------------------------------------------------------
++
+ function Import-BackupConfig([string]$Path) {
+     Write-Log "Чтение конфигурации: $Path"
+     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+@@ -849,6 +877,10 @@
+     return $d
+ }
+ 
++# ---------------------------------------------------------------------------
++# Временная рабочая папка и хранилище резервных копий
++# ---------------------------------------------------------------------------
++
+ function Initialize-WorkDir {
+     $configured = [string](Get-Opt $Script:Cfg 'WorkDir' '')
+     if ($configured) {
+@@ -929,6 +961,10 @@
+ # ---------------------------------------------------------------------------
+ # FTP
+ # ---------------------------------------------------------------------------
++# ---------------------------------------------------------------------------
++# FTP: подключение, выгрузка файлов и ротация на сервере
++# ---------------------------------------------------------------------------
++
+ function Get-FtpErrorText([Exception]$Ex) {
+     $e = $Ex
+     while ($null -ne $e) {
+@@ -1220,6 +1256,10 @@
+ # ---------------------------------------------------------------------------
+ # Выбор баз
+ # ---------------------------------------------------------------------------
++# ---------------------------------------------------------------------------
++# Выбор баз и создание копий по типам СУБД (MySQL, PostgreSQL, MSSQL, файлы, 1С)
++# ---------------------------------------------------------------------------
++
+ function Select-Databases {
+     param([string[]]$Available, $Job, [string[]]$SystemDbs, $JobResult)
+     $wanted = @(Get-Opt $Job 'Databases' @('*'))
+@@ -1808,6 +1848,10 @@
+ # ---------------------------------------------------------------------------
+ # Архивирование и контрольные суммы
+ # ---------------------------------------------------------------------------
++# ---------------------------------------------------------------------------
++# Сжатие, контрольные суммы и ротация локальных копий
++# ---------------------------------------------------------------------------
++
+ function New-BackupArchive([string]$SourceDir, [string]$ArchiveBase, [string]$Password) {
+     $srcFiles = @(Get-ChildItem -LiteralPath $SourceDir -Recurse -File -Force)
+     $srcSize = ($srcFiles | Measure-Object -Property Length -Sum).Sum
+@@ -1955,6 +1999,10 @@
+ # ---------------------------------------------------------------------------
+ # Выполнение одного задания
+ # ---------------------------------------------------------------------------
++# ---------------------------------------------------------------------------
++# Основной цикл задания: Invoke-BackupJob (дамп → проверка → публикация)
++# ---------------------------------------------------------------------------
++
+ function Invoke-BackupJob($Job, [int]$Index = 1, [int]$Total = 1) {
+     $Script:UsedNames = @{}
+     $name = [string]$Job.Name
+@@ -2259,6 +2307,10 @@
+ # ---------------------------------------------------------------------------
+ # Состояние: когда каждое задание последний раз прошло успешно
+ # ---------------------------------------------------------------------------
++# ---------------------------------------------------------------------------
++# Состояние прошлого запуска и уведомления (Telegram, почта, контроль давности)
++# ---------------------------------------------------------------------------
++
+ function Get-StatePath([string]$LogDir) { return (Join-Path $LogDir '_state.json') }
+ 
+ function Read-State([string]$LogDir) {
+@@ -2463,6 +2515,10 @@
+ # ---------------------------------------------------------------------------
+ # Восстановление из резервной копии
+ # ---------------------------------------------------------------------------
++# ---------------------------------------------------------------------------
++# Проверка копий и восстановление (все типы, замена с откатом)
++# ---------------------------------------------------------------------------
++
+ function Get-ArchiveHashCheck([string]$Archive) {
+     if (Test-Path -LiteralPath $Archive -PathType Container) {
+         $hf = Join-Path $Archive '_checksums.sha256'
+@@ -3307,6 +3363,10 @@
+ # ---------------------------------------------------------------------------
+ $Script:EncMagic = 'DBBKENC1'
+ 
++# ---------------------------------------------------------------------------
++# Шифрование копий без внешних архиваторов (файл .enc, AES-256 + HMAC)
++# ---------------------------------------------------------------------------
++
+ function Get-EncKeys([string]$Password, [byte[]]$Salt) {
+     $kdf = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($Password, $Salt, 200000)
+     try { $k = $kdf.GetBytes(64) } finally { $kdf.Dispose() }
+@@ -3412,6 +3472,10 @@
+ $Script:CloudReady = $false
+ $Script:CloudFailed = $false
+ 
++# ---------------------------------------------------------------------------
++# Облако, SFTP и rclone: выгрузка копий и ротация в облачном хранилище
++# ---------------------------------------------------------------------------
++
+ function Get-CloudTitle([string]$Kind) {
+     switch ($Kind) {
+         'yandex' { 'Яндекс Диск' } 'webdav' { 'WebDAV' } 's3' { 'S3' } 'sftp' { 'SFTP' } 'rclone' { 'rclone' } default { $Kind }
+@@ -3943,6 +4007,10 @@
+     return $del.ToArray()
+ }
+ 
++# ---------------------------------------------------------------------------
++# Дифференциальные копии: цепочки «полная + изменения»
++# ---------------------------------------------------------------------------
++
+ function Get-ChainsPath([string]$Safe) { return (Join-Path (Join-Path $Script:BackupRoot $Safe) '_chains.json') }
+ 
+ function Read-Chains([string]$Safe) {
+@@ -4055,6 +4123,10 @@
+ # ---------------------------------------------------------------------------
+ # История запусков (для недельной сводки)
+ # ---------------------------------------------------------------------------
++# ---------------------------------------------------------------------------
++# История запусков, недельная сводка и еженедельная проверка последних копий
++# ---------------------------------------------------------------------------
++
+ function Get-HistoryPath([string]$LogDir) { return (Join-Path $LogDir '_history.json') }
+ 
+ function Read-History([string]$LogDir) {
+@@ -4159,11 +4231,42 @@
  # ---------------------------------------------------------------------------
  # Плановая проверка: последняя копия каждого задания восстанавливается во временную базу
  # ---------------------------------------------------------------------------
@@ -57,7 +230,18 @@
      foreach ($j in @($Script:Cfg.Jobs)) {
          $n = [string]$j.Name
          if ($wanted.Count -gt 0 -and $wanted -notcontains $n) { continue }
-@@ -4523,9 +4558,10 @@
+@@ -4203,6 +4306,10 @@
+ # ---------------------------------------------------------------------------
+ # 1С: копия файла базы 1Cv8.1CD и отключение пользователей серверной базы
+ # ---------------------------------------------------------------------------
++# ---------------------------------------------------------------------------
++# 1С: теневые копии, служба rac и блокировка сеансов
++# ---------------------------------------------------------------------------
++
+ function Test-IsAdmin {
+     try { return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { return $false }
+ }
+@@ -4523,9 +4630,10 @@
  
      $jobsToRun = @($Script:Cfg.Jobs)
      if ($FtpOnly) { $jobsToRun = @(); Write-Log 'Режим проверки хранилищ (FTP и сетевая папка): задания не выполняются' }
@@ -72,7 +256,22 @@
              if (-not ($jobsToRun | Where-Object { [string]$_.Name -eq $w })) { throw "Задание '$w' не найдено в конфиге" }
 --- a/BackupManager.ps1
 +++ b/BackupManager.ps1
-@@ -529,6 +529,19 @@
+@@ -15,6 +15,14 @@
+     [string]$SelfTest = ''
+ )
+ 
++# Карта файла (основные блоки, сверху вниз):
++#   тема и элементы управления -> конфигурация -> каркас окна и журнал
++#   выполнения -> список заданий -> обнаружение баз (Discovery) -> сетевой
++#   поиск (базы и FTP) -> редактор задания -> разделы настроек (главный
++#   экран, FTP, облако, папка, уведомления, расписание, восстановление,
++#   журнал) -> трей и Планировщик -> мастер первой настройки.
++# Границы разделов помечены «# ==== ... ====\".
++
+ $ErrorActionPreference = 'Stop'
+ 
+ # Любая ошибка при запуске показывается в окне и сохраняется в файл - чтобы программа не «пропадала молча»
+@@ -529,6 +537,19 @@
  # строки и мягкое наведение. Штатные галочки, выбор, прокрутка и двойной
  # щелчок сохраняются: строки рисует сама Windows, мы задаём только их фон.
  # ---------------------------------------------------------------------------
@@ -92,7 +291,7 @@
  function Fit-ListViewLastColumn($lv) {
      if ($null -eq $lv) { return }
      try {
-@@ -539,6 +552,7 @@
+@@ -539,6 +560,7 @@
          $min = 100
          if ($n -eq 1) { $min = 140 }
          $w = $lv.ClientSize.Width - $sum - 4
@@ -100,7 +299,7 @@
          if ($w -lt $min) { $w = $min }
          if ($lv.Columns[$n - 1].Width -ne $w) { $lv.Columns[$n - 1].Width = $w }
      } catch { }
-@@ -569,6 +583,10 @@
+@@ -569,6 +591,10 @@
              if (($i % 2) -eq 1) { Set-ListViewRowBack $it $Script:LvTheme.RowAlt }
              else { Set-ListViewRowBack $it $Script:LvTheme.Row }
          }
@@ -111,7 +310,7 @@
      } catch { }
  }
  
-@@ -1138,8 +1156,12 @@
+@@ -1138,8 +1164,12 @@
      $logDir = Get-LogDir
      if ($RootOverride) { $logDir = Join-Path $RootOverride 'Логи' }
      $stamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
@@ -125,7 +324,7 @@
          $stamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
      }
      $exe = (Get-Process -Id $PID).Path
-@@ -1411,8 +1433,11 @@
+@@ -1411,8 +1441,11 @@
          $delta = Read-LogDelta -Path $path -Offset $st.Offset -Decoder $st.Decoder -Pending $st.Pending
          $st.Offset = [long]$delta.Offset; $st.Pending = [string]$delta.Pending
          if ($delta.Decoder) { $st.Decoder = $delta.Decoder }
@@ -139,7 +338,7 @@
              $rtb.SelectionStart = $rtb.TextLength
              $rtb.ScrollToCaret()
          }
-@@ -2692,6 +2717,10 @@
+@@ -2692,6 +2725,10 @@
  $fitOvCols = {
      try {
          $w = [int]$lvOv.ClientSize.Width - 6
@@ -150,6 +349,277 @@
          if ($w -lt 360) { Fit-ListViewLastColumn $lvOv; return }
          # Первые колонки имеют понятные минимумы, длинные значения получают
          # больше места. Последняя колонка забирает остаток, без горизонтального
+@@ -3548,7 +3585,10 @@
+ $chkFtp.Font = $Script:FontBold
+ $rFtpOn = Add-Row $ftpGrid 'Выгрузка на FTP' $chkFtp 'Копии всегда сохраняются на этом компьютере. FTP - вторая копия на случай поломки диска, вируса-шифровальщика и т.п.' -Bold
+ $tbFtpHost = New-TextBox 380
+-$rFtpHost = Add-Row $ftpGrid 'Адрес сервера' $tbFtpHost 'Например ftp.example.com или 192.168.1.5 (без ftp://).'
++$btnFtpFind = New-Button 'Найти в сети...'
++# Адрес можно не вводить руками: кнопка сканирует локальную сеть на FTP
++# (порт 21) и подставляет найденный сервер в поля настроек.
++$rFtpHost = Add-Row $ftpGrid 'Адрес сервера' (New-Line @($tbFtpHost, $btnFtpFind)) 'Например ftp.example.com или 192.168.1.5 (без ftp://). Кнопка «Найти в сети...» сама найдёт FTP-серверы в локальной сети.'
+ $numFtpPort = New-Number 1 65535 21
+ $rFtpPort = Add-Row $ftpGrid 'Порт' $numFtpPort 'Обычно 21.'
+ $tbFtpUser = New-TextBox 300
+@@ -3635,6 +3675,127 @@
+         [void](Invoke-BackendUi -ExtraArgs @('-TestOnly', '-FtpOnly') -Title 'Проверка подключения к FTP' -IsTest $true -Owner $main -ShotName 'test-ftp')
+     })
+ 
++# ---------------------------------------------------------------------------
++# Поиск FTP-серверов в локальной сети (порт 21) с чтением приветствия.
++# Возвращает @{ Host; Port } выбранного сервера или $null, если закрыто
++# без выбора. Используется из раздела «FTP / FTPS» и из мастера настройки.
++# ---------------------------------------------------------------------------
++function Show-FtpScanDialog {
++    $Script:FtpScanResult = $null
++    $f = New-Ctl Form @{ Text = 'Поиск FTP-серверов в сети'; Size = (Sz 780 480); MinimumSize = (Sz 640 360); StartPosition = 'CenterParent'; Font = $Script:FontMain; ShowInTaskbar = $false; MinimizeBox = $false }
++    # Поле диапазона и кнопка — в первой строке, пояснение — отдельно
++    # (та же раскладка, что в поиске баз данных: кнопка не выталкивается).
++    $top = New-Ctl TableLayoutPanel @{ Dock = 'Top'; Height = 84; ColumnCount = 1; RowCount = 2; Padding = (Pad 8 6 8 4) }
++    [void]$top.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
++    [void]$top.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 46)))
++    [void]$top.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
++    $topRow = New-Ctl FlowLayoutPanel @{ Dock = 'Fill'; WrapContents = $true; FlowDirection = 'LeftToRight'; Margin = (Pad 0 0 0 0) }
++    $tbRange = New-TextBox 260 (Get-LocalRange)
++    $btnGo = New-Button 'Искать' 0 'accent'
++    $lblSt = New-Ctl Label @{ Dock = 'Fill'; AutoSize = $false; AutoEllipsis = $true; Margin = (Pad 3 2 3 0); ForeColor = $Script:C.Gray; Text = 'Порт 21 (FTP). Для открытого сервера читается приветствие «220» — так видно, что это именно FTP-сервер.' }
++    $topRow.Controls.AddRange(@((New-Ctl Label @{ Text = 'Адреса:'; AutoSize = $true; Margin = (Pad 3 8 3 3) }), $tbRange, $btnGo))
++    $top.Controls.Add($topRow, 0, 0); $top.Controls.Add($lblSt, 0, 1)
++    $lv = New-Ctl ListView @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true; GridLines = $true; MultiSelect = $false; HideSelection = $false }
++    [void]$lv.Columns.Add('Адрес', 130); [void]$lv.Columns.Add('Имя компьютера', 230); [void]$lv.Columns.Add('Порт', 60); [void]$lv.Columns.Add('Приветствие сервера', 300)
++    Initialize-ListViewTheme $lv
++    $bottom = New-Ctl FlowLayoutPanel @{ Dock = 'Bottom'; Height = 58; FlowDirection = 'RightToLeft'; Padding = (Pad 8 6 8 0) }
++    $btnClose = New-Button 'Закрыть'
++    $btnUse = New-Button 'Использовать выбранный' 0 'primary'
++    $btnUse.Enabled = $false
++    $bottom.Controls.AddRange(@($btnClose, $btnUse))
++    $hint = New-Ctl Label @{ Dock = 'Bottom'; Height = 44; AutoEllipsis = $true; ForeColor = $Script:C.Gray; Text = 'Ищется только порт 21 в указанном диапазоне. После выбора адрес и порт подставятся в настройки FTP — останется ввести логин и пароль.' }
++    $f.Controls.Add($lv); $f.Controls.Add($hint); $f.Controls.Add($bottom); $f.Controls.Add($top)
++    $f.CancelButton = $btnClose
++    $btnClose.Add_Click({ $f.Close() })
++    $lv.Add_SelectedIndexChanged({ $btnUse.Enabled = ($lv.SelectedItems.Count -gt 0) })
++    $state = @{ Busy = $false; Cancel = $false }
++    $f.Add_FormClosing({ $state.Cancel = $true })
++    $btnUse.Add_Click({
++            $sel = $lv.SelectedItems
++            if ($sel.Count -eq 0) { return }
++            $row = $sel[0].Tag
++            if (-not $row) { return }
++            $Script:FtpScanResult = @{ Host = [string]$row.Ip; Port = [int]$row.Port }
++            $f.Close()
++        })
++    $runScan = {
++        if ($state.Busy) { $state.Cancel = $true; return }
++        try { $ips = Expand-IpRange $tbRange.Text } catch { Show-Msg $_.Exception.Message 'Warning' 'OK' $f; return }
++        $state.Busy = $true; $state.Cancel = $false
++        $btnGo.Text = 'Остановить'
++        $lv.Items.Clear()
++        $btnUse.Enabled = $false
++        $targets = New-Object System.Collections.Generic.List[object]
++        foreach ($ip in $ips) { $targets.Add(@($ip, 21)) }
++        $batch = 200; $done = 0; $found = 0
++        for ($s = 0; $s -lt $targets.Count -and -not $state.Cancel; $s += $batch) {
++            $pend = @()
++            foreach ($t in $targets.GetRange($s, [Math]::Min($batch, $targets.Count - $s))) {
++                $c = New-Object System.Net.Sockets.TcpClient
++                $task = $null
++                try { $task = $c.ConnectAsync($t[0], $t[1]) } catch { }
++                $pend += , @($t[0], [int]$t[1], $c, $task)
++            }
++            $sw = [System.Diagnostics.Stopwatch]::StartNew()
++            while ($sw.ElapsedMilliseconds -lt 600) {
++                [System.Windows.Forms.Application]::DoEvents()
++                if (@($pend | Where-Object { $_[3] -and -not $_[3].IsCompleted }).Count -eq 0) { break }
++                Start-Sleep -Milliseconds 30
++            }
++            foreach ($p in $pend) {
++                $ok = $false
++                try { $ok = ($p[3] -and $p[3].IsCompleted -and -not $p[3].IsFaulted -and $p[2].Connected) } catch { }
++                if (-not $ok) { try { $p[2].Close() } catch { }; continue }
++                # Порт открыт: читаем приветствие (FTP отвечает «220 ...» сразу),
++                # затем закрываем соединение — настройки сервера не меняются.
++                $banner = ''
++                try {
++                    $p[2].ReceiveTimeout = 2000
++                    $stream = $p[2].GetStream()
++                    $buf = New-Object byte[] 256
++                    $n = $stream.Read($buf, 0, $buf.Length)
++                    if ($n -gt 0) {
++                        $banner = ([System.Text.Encoding]::ASCII.GetString($buf, 0, $n) -split "`r?`n")[0].Trim()
++                        if ($banner.Length -gt 80) { $banner = $banner.Substring(0, 80) }
++                    }
++                } catch { $banner = '' }
++                try { $p[2].Close() } catch { }
++                $found++
++                $name = ''
++                try { $name = [System.Net.Dns]::GetHostEntry($p[0]).HostName } catch { }
++                $it = New-Object System.Windows.Forms.ListViewItem([string]$p[0])
++                [void]$it.SubItems.Add($name)
++                [void]$it.SubItems.Add([string]$p[1])
++                [void]$it.SubItems.Add($banner)
++                $it.Tag = [pscustomobject]@{ Ip = [string]$p[0]; Port = [int]$p[1] }
++                [void]$lv.Items.Add($it)
++            }
++            $done += $pend.Count
++            $lblSt.Text = "Проверено адресов: $done из $($ips.Count), найдено FTP-серверов: $found"
++            [System.Windows.Forms.Application]::DoEvents()
++        }
++        Set-ListViewBanding $lv
++        if ($state.Cancel) { $lblSt.Text += ' (остановлено)' }
++        elseif ($found -eq 0) { $lblSt.Text = 'Готово. FTP-серверы (порт 21) не найдены. Проверьте диапазон или введите адрес вручную.' }
++        else { $lblSt.Text = "Готово. Найдено FTP-серверов: $found. Выберите строку и нажмите «Использовать выбранный»." }
++        $state.Busy = $false
++        $btnGo.Text = 'Искать'
++    }
++    $btnGo.Add_Click($runScan)
++    [void]$f.ShowDialog($main)
++    return $Script:FtpScanResult
++}
++
++$btnFtpFind.Add_Click({
++        $sel = Show-FtpScanDialog
++        if ($sel) {
++            $tbFtpHost.Text = [string]$sel.Host
++            $numFtpPort.Value = [Math]::Min(65535, [Math]::Max(1, [int]$sel.Port))
++            $rFtpHost.Hint.Text = "Найдено в сети и подставлено: $($sel.Host):$($sel.Port). Осталось ввести логин и пароль."
++            $rFtpHost.Hint.ForeColor = $Script:C.Green
++        }
++    })
++
+ # ===========================================================================
+ # Раздел: Облачное хранение
+ # ===========================================================================
+@@ -5039,13 +5200,129 @@
+     [void]$f.ShowDialog($main)
+     if ($Script:WizResult) {
+         Write-StorageTab
++        # Шаг 2: FTP-сервер (необязательно). Базы данных при этом ищутся
++        # автоматически в фоне — это не зависит от мастера.
++        $ftpStep = Show-FirstRunFtpStep
+         Show-Page $tabOverview
+-        Set-Status 'Папка для копий сохранена. Теперь добавьте базу на главном экране.' $Script:C.Green
++        if ($ftpStep -eq 'saved') {
++            Set-Status 'Папка и FTP сохранены. Базы данных ищутся автоматически — они появятся на главном экране.' $Script:C.Green
++        } else {
++            Set-Status 'Папка сохранена, FTP не настроен (настроить позже: раздел «FTP / FTPS»). Базы данных ищутся автоматически — они появятся на главном экране.' $Script:C.Green
++        }
+     } else {
+         Set-Status 'Первая настройка не завершена: папку для копий можно выбрать в разделе «Папка и хранение копий».' $Script:C.Amber
+     }
+ }
+ 
++# ===========================================================================
++# Шаг 2 мастера первой настройки: FTP-сервер (необязательно).
++# Адрес можно найти в сети (Show-FtpScanDialog), логин и пароль вводит
++# пользователь — секреты автоматически не подтягиваются.
++# Возвращает 'saved' (FTP настроен) или 'skipped' (FTP выключен).
++# ===========================================================================
++function Show-FirstRunFtpStep {
++    $Script:WizFtpResult = 'skipped'
++    $f = New-Ctl Form @{ Text = 'Первая настройка — шаг 2 из 2'; ClientSize = (Sz 700 360); StartPosition = 'CenterParent'; FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false; Font = $Script:FontMain; BackColor = $Script:C.Page; Padding = (Pad 18 14 18 12); ShowInTaskbar = $false }
++    $grid = New-Ctl TableLayoutPanel @{ Dock = 'Fill'; ColumnCount = 1; RowCount = 6 }
++    [void]$grid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
++    foreach ($i in 1..6) { [void]$grid.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize))) }
++    $lblT = New-Ctl Label @{ Text = 'FTP-сервер для второй копии (можно пропустить)'; Font = $Script:FontBig; AutoSize = $true; ForeColor = $Script:C.Navy; Margin = (Pad 0 0 0 8) }
++    $lblI = New-Ctl Label @{ Text = 'Базы данных программа ищет сама — они появятся на главном экране. Здесь настройте выгрузку копий на FTP: нажмите «Найти в сети...» или введите адрес, затем укажите логин и пароль. Пароль автоматически не подтягивается — введите его сами.'; AutoSize = $true; MaximumSize = (Sz 640 0); ForeColor = $Script:C.Text; Margin = (Pad 0 0 0 12) }
++    $tbWizFtpHost = New-TextBox 230
++    $numWizFtpPort = New-Number 1 65535 21 70
++    $btnWizFtpFind = New-Button 'Найти в сети...'
++    $lineHost = New-Line @($btnWizFtpFind, (New-Ctl Label @{ Text = 'Адрес:'; AutoSize = $true; Margin = (Pad 10 6 4 0) }), $tbWizFtpHost, (New-Ctl Label @{ Text = 'Порт:'; AutoSize = $true; Margin = (Pad 8 6 4 0) }), $numWizFtpPort)
++    $tbWizFtpUser = New-TextBox 150
++    $tbWizFtpPass = New-PasswordBox
++    $lineCreds = New-Line @((New-Ctl Label @{ Text = 'Логин:'; AutoSize = $true; Margin = (Pad 2 6 4 0) }), $tbWizFtpUser, (New-Ctl Label @{ Text = 'Пароль:'; AutoSize = $true; Margin = (Pad 8 6 4 0) }), $tbWizFtpPass)
++    $lblWizFtpSt = New-Ctl Label @{ Text = 'Сервер не выбран — введите адрес вручную, найдите в сети или нажмите «Пропустить».'; AutoSize = $true; MaximumSize = (Sz 640 0); ForeColor = $Script:C.Gray; Margin = (Pad 0 8 0 8) }
++    $wizFtpBtns = New-Ctl FlowLayoutPanel @{ AutoSize = $true; AutoSizeMode = 'GrowAndShrink'; FlowDirection = 'RightToLeft'; Dock = 'Fill' }
++    $btnWizFtpDone = New-Button 'Готово' 0 'primary'
++    $btnWizFtpTest = New-Button 'Проверить подключение'
++    $btnWizFtpSkip = New-Button 'Пропустить'
++    # Порядок добавления при потоке справа налево: Готово окажется справа.
++    $wizFtpBtns.Controls.AddRange(@($btnWizFtpDone, $btnWizFtpTest, $btnWizFtpSkip))
++    $grid.Controls.Add($lblT, 0, 0); $grid.Controls.Add($lblI, 0, 1); $grid.Controls.Add($lineHost, 0, 2); $grid.Controls.Add($lineCreds, 0, 3); $grid.Controls.Add($lblWizFtpSt, 0, 4); $grid.Controls.Add($wizFtpBtns, 0, 5)
++    $f.Controls.Add($grid)
++    $f.CancelButton = $btnWizFtpSkip
++
++    $btnWizFtpFind.Add_Click({
++            $sel = Show-FtpScanDialog
++            if ($sel) {
++                $tbWizFtpHost.Text = [string]$sel.Host
++                $numWizFtpPort.Value = [Math]::Min(65535, [Math]::Max(1, [int]$sel.Port))
++                $lblWizFtpSt.Text = "Найден FTP-сервер: $($sel.Host):$($sel.Port). Укажите логин и пароль."
++                $lblWizFtpSt.ForeColor = $Script:C.Green
++            }
++        })
++
++    # Общая запись полей мастера в конфиг; пароль шифруется сразу (DPAPI).
++    $writeWizFtp = {
++        $x = $Script:Config.Ftp
++        $x['Host'] = ($tbWizFtpHost.Text.Trim() -replace '^(ftps?://)', '').TrimEnd('/')
++        $x['Port'] = [int]$numWizFtpPort.Value
++        $x['User'] = $tbWizFtpUser.Text.Trim()
++        if ($tbWizFtpPass.Text) { $x['Password'] = Protect-Secret $tbWizFtpPass.Text; $tbWizFtpPass.Text = '' }
++        if (-not $x['RemoteDir']) { $x['RemoteDir'] = '/backups' }
++    }
++
++    $btnWizFtpTest.Add_Click({
++            if (-not $tbWizFtpHost.Text.Trim() -or -not $tbWizFtpUser.Text.Trim()) {
++                $lblWizFtpSt.Text = 'Заполните адрес сервера и логин, чтобы проверить подключение.'
++                $lblWizFtpSt.ForeColor = $Script:C.Amber
++                return
++            }
++            & $writeWizFtp
++            $Script:Config.Ftp['Enabled'] = $true
++            if (-not (Save-Config -Quiet)) {
++                $lblWizFtpSt.Text = "Не удалось сохранить настройки: $($Script:LastSaveError)"
++                $lblWizFtpSt.ForeColor = $Script:C.Red
++                return
++            }
++            $code = Invoke-BackendUi -ExtraArgs @('-TestOnly', '-FtpOnly') -Title 'Проверка подключения к FTP' -IsTest $true -Owner $f -ShotName 'test-ftp-wizard'
++            if ($code -ge 0 -and $code -le 1) {
++                $lblWizFtpSt.Text = 'Подключение работает. Нажмите «Готово», чтобы сохранить настройки.'
++                $lblWizFtpSt.ForeColor = $Script:C.Green
++            } else {
++                $lblWizFtpSt.Text = 'Подключение не прошло — причина в журнале. Исправьте данные или нажмите «Пропустить».'
++                $lblWizFtpSt.ForeColor = $Script:C.Red
++            }
++        })
++    $btnWizFtpSkip.Add_Click({
++            $Script:Config.Ftp['Enabled'] = $false
++            try { Save-Config -Quiet } catch { }
++            $Script:WizFtpResult = 'skipped'
++            $f.Close()
++        })
++    $btnWizFtpDone.Add_Click({
++            $ftpHost = $tbWizFtpHost.Text.Trim()
++            if (-not $ftpHost) {
++                # Пустой адрес = FTP не нужен
++                $Script:Config.Ftp['Enabled'] = $false
++                try { Save-Config -Quiet } catch { }
++                $Script:WizFtpResult = 'skipped'
++                $f.Close()
++                return
++            }
++            if (-not $tbWizFtpUser.Text.Trim()) {
++                $lblWizFtpSt.Text = 'Укажите логин от FTP-сервера или нажмите «Пропустить».'
++                $lblWizFtpSt.ForeColor = $Script:C.Amber
++                return
++            }
++            & $writeWizFtp
++            $Script:Config.Ftp['Enabled'] = $true
++            if (-not (Save-Config -Quiet)) {
++                $lblWizFtpSt.Text = "Настройки не сохранены: $($Script:LastSaveError)"
++                $lblWizFtpSt.ForeColor = $Script:C.Red
++                return
++            }
++            $Script:WizFtpResult = 'saved'
++            $f.Close()
++        })
++    [void]$f.ShowDialog($main)
++    return $Script:WizFtpResult
++}
++
+ $main.Add_Shown({
+         $Script:UiReady = $true
+         $Script:AllowTaskQuery = $true
 --- a/README.md
 +++ b/README.md
 @@ -4,6 +4,8 @@
@@ -161,7 +631,7 @@
  Версия 1.3.2: усилены проверки безопасности SFTP и временной рабочей папки, проверка сертификата SQL Server по умолчанию не отключается; добавлены настройки TLS для MySQL/PostgreSQL. Доработан интерфейс — тёмная тема, компактный главный экран с основными действиями и тремя карточками, выдвижная панель настроек по кнопке с шестерёнкой вместо постоянного бокового меню. На главном экране сразу показываются все найденные базы с отдельной галочкой «Резервировать», а при ручном запуске можно выбрать папку для копий. Добавлены выбор основной папки хранения, автоматическая загрузка индивидуальных настроек, мастер первоначальной настройки, ускорен запуск. Все возможности предыдущих версий сохранены.
  
  ## Изменения интерфейса, логики отображения и производительности
-@@ -456,4 +458,12 @@
+@@ -456,4 +458,21 @@
  - восстановление с заменой не уничтожает прежние данные до успешной загрузки новых; опись копии (пути, метка времени) проверяется на подмену;
  - ZIP проверяется по SHA-256 каждого файла (встроенная распаковка .NET не проверяет CRC); скрытые файлы теперь архивируются, проверяются и восстанавливаются;
  - обнаружение: клиенты ищутся и в стандартных каталогах, запросы идут с таймаутом без ожидания пароля, ошибки клиента не попадают в список баз, быстрая проверка не выдаёт «Найдена» за подтверждённую; SQLite, Access и DBF определяются по заголовку файла в просматриваемых папках;
@@ -176,6 +646,15 @@
 +- **Окно выполнения:** новые строки лога обрабатываются один раз за тик вместо двух материализаций массива.
 +
 +Правки проверены статически (`tools/pslint.py`, UTF-8 BOM, целостность архива, симуляция разбора имён); запуск на Windows не выполнялся — подробности и порядок проверки в `AUDIT-REPORT.md` (раздел 14).
++
++## Что добавлено: поиск FTP-серверов и второй шаг мастера
++
++- **«Найти в сети...»** — кнопка рядом с адресом FTP-сервера в разделе «FTP / FTPS» и в мастере первой настройки. Программа сканирует локальную сеть на FTP-серверы (порт 21), читает приветствие сервера («220 ...» — видно, что это именно FTP) и показывает список: адрес, имя компьютера, приветствие. «Использовать выбранный» подставляет адрес и порт в настройки — остаётся ввести логин и пароль.
++- **Мастер первой настройки стал двухшаговым.** Шаг 1 — папка для копий (как раньше). Шаг 2 — FTP-сервер, необязательно: «Найти в сети...», логин, пароль, «Проверить подключение» (запускает настоящую проверку входа, папки и записи тестового файла) и «Готово». Кнопка «Пропустить» (или Esc) оставляет FTP выключенным. Пароль шифруется сразу при сохранении.
++- **Базы данных при этом ищутся автоматически** — после завершения мастера они появятся на главном экране с галочками «Резервировать».
++- **Читаемость кода:** оба основных скрипта получили «карту» файлов с перечнем блоков, а движок — 16 разделителей групп функций (журнал, конфигурация, утилиты, хранилище, FTP, создание копий, ротация, цикл задания, уведомления, восстановление, шифрование, облако, дифференциалы, история, 1С). Код не менялся — только комментарии.
++
++Напоминание: пароли и другие секреты автоматически не подтягиваются — это осознанное ограничение безопасности; их вводит пользователь, и они хранятся в зашифрованном виде (DPAPI).
 --- a/AUDIT-REPORT.md
 +++ b/AUDIT-REPORT.md
 @@ -1,4 +1,4 @@
@@ -184,7 +663,7 @@
  
  ## 0. Главное: что проверялось и чем
  
-@@ -203,3 +203,35 @@
+@@ -203,3 +203,64 @@
  
  - Windows PowerShell 5.1 Parser API для каждого `.ps1`; исполнение `tests/test-*.ps1`; запуск WinForms; клики/потоки/DPI/доступность; фактические ACL на Windows; Планировщик; реальное резервное копирование и восстановление для MySQL/MariaDB, PostgreSQL, SQL Server, SQLite, Access/DBF и 1С; SFTP/FTPS/rclone; проверка TLS на сетевом уровне; нагрузочное тестирование и поведение после внезапного завершения процесса.
  - В текущем повторном аудите дополнительно сверены параметры SFTP HostKey, TLS MySQL/MariaDB и sqlcmd с документацией поставщиков. Эти внешние документы уточняют контракт параметров, но не заменяют интеграционные испытания на Windows. Следовательно, эта сборка прошла статическую инженерную проверку, но **не является подтверждённой эксплуатационными испытаниями Windows-сборкой**.
@@ -220,6 +699,35 @@
 +### Не выполнено в этой среде
 +
 +Запуск `tests/*.ps1` на Windows PowerShell 5.1, AST-разбор настоящим парсером, открытие окон, визуальная проверка раскладки при 100/125/150/200 % и реальные запуски копирования. Перед доверием сборке выполните порядок из раздела 8.
++
++## 15. Поиск FTP-серверов, второй шаг мастера и читаемость кода (18.12.2026)
++
++**Статус: ДОБАВЛЕНО / ИЗМЕНЕНО, НЕ ПРОВЕРЕНО запуском.** Движок `Backup-Databases.ps1` изменён только комментариями (карта файла + 16 разделителей групп) — поведение не менялось. Функциональные изменения — в `BackupManager.ps1`.
++
++### Поиск FTP-серверов в сети
++
++- Новая функция `Show-FtpScanDialog`: сканирует указанный диапазон адресов (по умолчанию локальная подсеть, `Get-LocalRange`) на открытый порт 21; для открытых серверов читается приветствие (ASCII, таймаут 2 с, до 80 символов), затем соединение закрывается. Результат — список «Адрес / Имя / Порт / Приветствие» и возврат `@{ Host; Port }` или `$null`.
++- Кнопка «Найти в сети...» в разделе «FTP / FTPS» (строка «Адрес сервера»): выбранный сервер подставляется в поля адреса и порта, подсказка строки обновляется.
++- Используется паттерн пакетного `ConnectAsync` с `DoEvents`, уже применённый в поиске баз данных; DNS-имя берётся обратным разрешением.
++
++### Мастер первой настройки: шаг 2 (FTP)
++
++- После успешного шага с папкой показывается `Show-FirstRunFtpStep`: «Найти в сети...», адрес, порт, логин, пароль, «Проверить подключение», «Готово», «Пропустить» (Esc = пропустить).
++- «Проверить подключение» записывает поля в конфиг (пароль — через `Protect-Secret`, DPAPI), ставит `Ftp.Enabled = true`, сохраняет конфиг и запускает движок с `-TestOnly -FtpOnly` — та же проверка, что кнопка в разделе FTP.
++- «Готово» требует адрес и логин (пустой адрес = пропустить), сохраняет `Ftp.Enabled = true`. «Пропустить»/закрытие окна сохраняют `Ftp.Enabled = false`. Итоговый статус в строке состояния сообщает про автоматический поиск баз.
++- Секреты автоматически не подтягиваются: адрес ищется сетевым сканом, логин и пароль вводит пользователь (записано в подсказке шага).
++
++### Читаемость
++
++- «Карта файла» в начале `Backup-Databases.ps1` и `BackupManager.ps1` (перечень основных блоков сверху вниз).
++- 16 разделителей групп в движке: журнал и секреты; чтение конфига; запуск и поиск утилит; загрузка конфигурации; хранилище; FTP; создание копий; сжатие и ротация; цикл задания; состояние и уведомления; восстановление; шифрование `.enc`; облако/SFTP; дифференциалы; история и сводки; 1С (rac, сеансы).
++- Комментарии и разделители — только additions; исполняемый код не реформатировался, чтобы не менять поведение и не ломать статические проверки тестов.
++
++### Проверено статически
++
++`tools/pslint.py` по 14 файлам: 344 функции, 0 замечаний; UTF-8 BOM; целостность ZIP; сохранение строк, требуемых `test-ui-audit` (статус мастера, кнопка «Поиск серверов в сети») и прочих проверок тестов. **НЕ проверено:** открытие окон, сканирование в реальной сети, работа мастера и подстановка адреса на Windows.
++
++**Дополнительно найден и исправлен старый дефект теста** (существовал и в исходной 1.3.2, проверено на оригинале): `tests/test-ui-audit.ps1`, проверка «статус незавершённого мастера» искала подстроку `раздел «Папка и хранение копий».`, тогда как статус в коде — `в разделе «Папка и хранение копий».` (с буквой «е»). Паттерн приведён к фактической строке; на исходном пакете эта проверка заведомо проваливалась.
 --- a/tests/test-engine-safety.ps1
 +++ b/tests/test-engine-safety.ps1
 @@ -1,4 +1,4 @@
@@ -228,3 +736,14 @@
  # уникальные имена дампов, ротация, атомарная запись, распознавание файловых баз по заголовку.
  # Функции берутся из настоящих файлов проекта (через разбор AST). Требуется Windows PowerShell 5.1 или новее.
  param([string]$ProjectDir = (Split-Path $PSScriptRoot -Parent))
+--- a/tests/test-ui-audit.ps1
++++ b/tests/test-ui-audit.ps1
+@@ -73,7 +73,7 @@
+ Check 'встроенная справка использует новые названия дополнительных подключений' ($src.Contains('Раздел «FTP / FTPS» или «Облачное хранение»'))
+ Check 'встроенная справка использует название главного раздела' ($src.Contains('главном экране («Базы данных»)'))
+ Check 'встроенная справка указывает актуальный раздел журнала' ($src.Contains('раздел «Журнал операций»') -and -not ($src -match 'раздел «Журнал запусков»'))
+-Check 'статус незавершённого мастера указывает актуальный раздел хранения' ($src.Contains('раздел «Папка и хранение копий».'))
++Check 'статус незавершённого мастера указывает актуальный раздел хранения' ($src.Contains('в разделе «Папка и хранение копий».'))
+ $discPath = Join-Path $ProjectDir 'Discovery.ps1'
+ $disc = [System.IO.File]::ReadAllText($discPath)
+ Check 'Discovery.ps1 подключён'          ($src.Contains("Discovery.ps1"))
