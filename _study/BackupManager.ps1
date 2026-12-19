@@ -3013,18 +3013,6 @@ function Get-DiscoveryCredentials {
     return @($out)
 }
 
-function Get-FoundKindTitle([string]$Kind) {
-    switch ($Kind) {
-        'MySQL' { return 'MySQL' }
-        'MariaDB' { return 'MariaDB' }
-        'PostgreSQL' { return 'PostgreSQL' }
-        'MSSQL' { return 'Microsoft SQL Server' }
-        'OneC' { return '1С (файловая)' }
-        'File' { return 'Файловая база' }
-        default { return $Kind }
-    }
-}
-
 function Set-FoundStatus([string]$Text, $Color = $null) {
     if ($null -eq $Color) { $Color = $Script:C.Gray }
     try { $lblFoundStatus.Text = $Text; $lblFoundStatus.ForeColor = $Color } catch { }

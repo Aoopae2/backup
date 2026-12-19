@@ -149,6 +149,7 @@ $Script:FtpPassword  = $null
 $Script:FtpReady     = $false
 $Script:SevenZip     = $null
 $Script:ToolCache    = @{}
+$Script:MySqlVerCache = @{}
 $Script:Results      = New-Object System.Collections.Generic.List[object]
 $Script:ExitCode     = 0
 $Script:DefaultRoot  = 'Бэкапы баз данных'
@@ -169,6 +170,7 @@ $Script:Rar          = $null
 $Script:OneCLock     = $null
 $Script:RacExe       = $null
 $Script:Secrets      = New-Object System.Collections.Generic.List[string]
+$Script:SecretsSorted = $null
 $Script:UsedNames    = @{}
 $Script:PartialPrefix = '.partial-'
 
@@ -188,7 +190,12 @@ function Register-Secret([string]$Value) {
 
 function Hide-Secrets([string]$Text) {
     if ([string]::IsNullOrEmpty($Text) -or $Script:Secrets.Count -eq 0) { return $Text }
-    foreach ($s in @($Script:Secrets | Sort-Object Length -Descending)) {
+    # Порядок «сначала длинные» нужен каждый вызов (запись в лог идёт часто),
+    # но список меняется только при регистрации секрета - кэшируем по счётчику.
+    if ($null -eq $Script:SecretsSorted -or $Script:SecretsSorted.Count -ne $Script:Secrets.Count) {
+        $Script:SecretsSorted = @($Script:Secrets | Sort-Object Length -Descending)
+    }
+    foreach ($s in $Script:SecretsSorted) {
         if ($Text.Contains($s)) { $Text = $Text.Replace($s, '*****') }
     }
     return $Text
@@ -350,9 +357,6 @@ function Write-ErrorDetails {
 
 # ---------------------------------------------------------------------------
 # Вспомогательные функции
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# Чтение конфигурации и служебные преобразования (имена, размеры, даты)
 # ---------------------------------------------------------------------------
 
 function Get-Opt {
@@ -586,32 +590,46 @@ function Find-Tool([string]$Name) {
         if (Test-Path -LiteralPath $configured -PathType Leaf) { return (Resolve-Path -LiteralPath $configured).Path }
         Write-Log "Путь к '$Name' из конфига не существует: $configured. Ищу автоматически." WARN
     }
-    if ($Name -eq '1cv8') { return (Find-OneCPlatform) }
-    foreach ($candidate in @("$Name.exe", $Name)) {
-        $cmd = Get-Command $candidate -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($cmd) { return $cmd.Path }
+    # Автопоиск дорогой: Get-Command и до нескольких десятков масок
+    # Get-ChildItem по Program Files. За время одного запуска результат не
+    # меняется - кэшируем (включая «не найдено»): повторные вызовы на слабой
+    # машине экономят секунды. Путь из конфига проверяется до кэша, поэтому
+    # предупреждение «путь не существует» по-прежнему пишется при каждом вызове.
+    $cacheKey = "auto:$Name"
+    if ($Script:ToolCache.ContainsKey($cacheKey)) { return $Script:ToolCache[$cacheKey] }
+    $found = $null
+    if ($Name -eq '1cv8') {
+        $found = Find-OneCPlatform
+    } else {
+        foreach ($candidate in @("$Name.exe", $Name)) {
+            $cmd = Get-Command $candidate -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cmd) { $found = $cmd.Path; break }
+        }
+        if (-not $found) {
+            $pf = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432) | Where-Object { $_ } | Select-Object -Unique
+            $patterns = New-Object System.Collections.Generic.List[string]
+            foreach ($p in $pf) {
+                $patterns.Add("$p\MySQL\*\bin\$Name.exe")
+                $patterns.Add("$p\MariaDB*\bin\$Name.exe")
+                $patterns.Add("$p\PostgreSQL\*\bin\$Name.exe")
+                $patterns.Add("$p\Microsoft SQL Server\Client SDK\ODBC\*\Tools\Binn\$Name.exe")
+                $patterns.Add("$p\Microsoft SQL Server\*\Tools\Binn\$Name.exe")
+                $patterns.Add("$p\SqlCmd\$Name.exe")
+                $patterns.Add("$p\7-Zip\$Name.exe")
+                $patterns.Add("$p\WinRAR\$Name.exe")
+                $patterns.Add("$p\WinSCP\$Name.exe")
+                $patterns.Add("$p\rclone\$Name.exe")
+            }
+            $patterns.Add("C:\xampp\mysql\bin\$Name.exe")
+            $patterns.Add("C:\OpenServer\modules\database\*\bin\$Name.exe")
+            foreach ($pat in $patterns) {
+                $f = Get-ChildItem -Path $pat -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+                if ($f) { $found = $f.FullName; break }
+            }
+        }
     }
-    $pf = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432) | Where-Object { $_ } | Select-Object -Unique
-    $patterns = New-Object System.Collections.Generic.List[string]
-    foreach ($p in $pf) {
-        $patterns.Add("$p\MySQL\*\bin\$Name.exe")
-        $patterns.Add("$p\MariaDB*\bin\$Name.exe")
-        $patterns.Add("$p\PostgreSQL\*\bin\$Name.exe")
-        $patterns.Add("$p\Microsoft SQL Server\Client SDK\ODBC\*\Tools\Binn\$Name.exe")
-        $patterns.Add("$p\Microsoft SQL Server\*\Tools\Binn\$Name.exe")
-        $patterns.Add("$p\SqlCmd\$Name.exe")
-        $patterns.Add("$p\7-Zip\$Name.exe")
-        $patterns.Add("$p\WinRAR\$Name.exe")
-        $patterns.Add("$p\WinSCP\$Name.exe")
-        $patterns.Add("$p\rclone\$Name.exe")
-    }
-    $patterns.Add("C:\xampp\mysql\bin\$Name.exe")
-    $patterns.Add("C:\OpenServer\modules\database\*\bin\$Name.exe")
-    foreach ($pat in $patterns) {
-        $f = Get-ChildItem -Path $pat -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
-        if ($f) { return $f.FullName }
-    }
-    return $null
+    $Script:ToolCache[$cacheKey] = $found
+    return $found
 }
 
 function Find-OneCPlatform {
@@ -984,9 +1002,6 @@ function Initialize-Storage {
 # ---------------------------------------------------------------------------
 # FTP
 # ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# FTP: подключение, выгрузка файлов и ротация на сервере
-# ---------------------------------------------------------------------------
 
 function Get-FtpErrorText([Exception]$Ex) {
     $e = $Ex
@@ -1279,9 +1294,6 @@ function Remove-FtpTree([string]$RemotePath) {
 # ---------------------------------------------------------------------------
 # Выбор баз
 # ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# Выбор баз и создание копий по типам СУБД (MySQL, PostgreSQL, MSSQL, файлы, 1С)
-# ---------------------------------------------------------------------------
 
 function Select-Databases {
     param([string[]]$Available, $Job, [string[]]$SystemDbs, $JobResult)
@@ -1336,10 +1348,15 @@ function Get-MySqlTlsOptionLine([string]$ClientVersion) {
 function Get-MySqlClientVer([string]$mysql) {
     # Версия клиента нужна и в бэкапе, и в восстановлении: от неё зависит
     # TLS-строка конфига и сверка семейства mysql/mysqldump.
+    # mysql --version - запуск процесса; за один запуск версия не меняется,
+    # поэтому успешный ответ кэшируем. Ошибки не кэшируем: повторная попытка
+    # сохраняет диагностику.
+    if ($Script:MySqlVerCache.ContainsKey($mysql)) { return $Script:MySqlVerCache[$mysql] }
     $r = Invoke-External -FilePath $mysql -Arguments @('--version') -TimeoutSec 30
     if ($r.ExitCode -ne 0) { Assert-ExternalOk $r 'mysql --version' }
     $ver = ($r.StdOut + ' ' + $r.StdErr).Trim()
     if (-not $ver) { throw 'mysql --version не вернул сведения о версии.' }
+    $Script:MySqlVerCache[$mysql] = $ver
     return $ver
 }
 
@@ -1882,9 +1899,6 @@ function Invoke-OneCJob($Job, [string]$RunDir, $JobResult) {
 # ---------------------------------------------------------------------------
 # Архивирование и контрольные суммы
 # ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# Сжатие, контрольные суммы и ротация локальных копий
-# ---------------------------------------------------------------------------
 
 function New-BackupArchive([string]$SourceDir, [string]$ArchiveBase, [string]$Password) {
     $srcFiles = @(Get-ChildItem -LiteralPath $SourceDir -Recurse -File -Force)
@@ -2032,9 +2046,6 @@ function Remove-OldLocalBackups([string]$Dir, [int]$Days, [int]$MinKeep, [string
 
 # ---------------------------------------------------------------------------
 # Выполнение одного задания
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# Основной цикл задания: Invoke-BackupJob (дамп → проверка → публикация)
 # ---------------------------------------------------------------------------
 
 function Invoke-BackupJob($Job, [int]$Index = 1, [int]$Total = 1) {
@@ -2341,9 +2352,6 @@ function Copy-ToNetwork([string[]]$Files, [string]$Safe, [string]$SubDir, [strin
 # ---------------------------------------------------------------------------
 # Состояние: когда каждое задание последний раз прошло успешно
 # ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# Состояние прошлого запуска и уведомления (Telegram, почта, контроль давности)
-# ---------------------------------------------------------------------------
 
 function Get-StatePath([string]$LogDir) { return (Join-Path $LogDir '_state.json') }
 
@@ -2548,9 +2556,6 @@ function Invoke-StaleCheck {
 
 # ---------------------------------------------------------------------------
 # Восстановление из резервной копии
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# Проверка копий и восстановление (все типы, замена с откатом)
 # ---------------------------------------------------------------------------
 
 function Get-ArchiveHashCheck([string]$Archive) {
@@ -4154,9 +4159,6 @@ function Test-SpaceForecast([string]$JobName, [string]$JobDir) {
 # ---------------------------------------------------------------------------
 # История запусков (для недельной сводки)
 # ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# История запусков, недельная сводка и еженедельная проверка последних копий
-# ---------------------------------------------------------------------------
 
 function Get-HistoryPath([string]$LogDir) { return (Join-Path $LogDir '_history.json') }
 
@@ -4336,9 +4338,6 @@ function Send-VerifyReport {
 
 # ---------------------------------------------------------------------------
 # 1С: копия файла базы 1Cv8.1CD и отключение пользователей серверной базы
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# 1С: теневые копии, служба rac и блокировка сеансов
 # ---------------------------------------------------------------------------
 
 function Test-IsAdmin {

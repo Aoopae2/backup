@@ -29,7 +29,22 @@
  $Script:LogBuffer    = New-Object System.Collections.Generic.List[string]
  $Script:ErrorCount   = 0
  $Script:WarnCount    = 0
-@@ -162,6 +175,10 @@
+@@ -136,6 +149,7 @@
+ $Script:FtpReady     = $false
+ $Script:SevenZip     = $null
+ $Script:ToolCache    = @{}
++$Script:MySqlVerCache = @{}
+ $Script:Results      = New-Object System.Collections.Generic.List[object]
+ $Script:ExitCode     = 0
+ $Script:DefaultRoot  = 'Бэкапы баз данных'
+@@ -156,12 +170,17 @@
+ $Script:OneCLock     = $null
+ $Script:RacExe       = $null
+ $Script:Secrets      = New-Object System.Collections.Generic.List[string]
++$Script:SecretsSorted = $null
+ $Script:UsedNames    = @{}
+ $Script:PartialPrefix = '.partial-'
+ 
  # Секреты (пароли, токены), которые программа расшифровала в этом запуске. Любая строка лога и
  # сообщения об ошибке проходит через Hide-Secrets, поэтому пароль не попадает в журнал, даже если
  # его вернула внешняя утилита или он оказался в тексте исключения.
@@ -40,7 +55,21 @@
  function Register-Secret([string]$Value) {
      if ([string]::IsNullOrEmpty($Value) -or $Value.Length -lt 4) { return }
      foreach ($v in @($Value, [Uri]::EscapeDataString($Value))) {
-@@ -224,7 +241,15 @@
+@@ -171,7 +190,12 @@
+ 
+ function Hide-Secrets([string]$Text) {
+     if ([string]::IsNullOrEmpty($Text) -or $Script:Secrets.Count -eq 0) { return $Text }
+-    foreach ($s in @($Script:Secrets | Sort-Object Length -Descending)) {
++    # Порядок «сначала длинные» нужен каждый вызов (запись в лог идёт часто),
++    # но список меняется только при регистрации секрета - кэшируем по счётчику.
++    if ($null -eq $Script:SecretsSorted -or $Script:SecretsSorted.Count -ne $Script:Secrets.Count) {
++        $Script:SecretsSorted = @($Script:Secrets | Sort-Object Length -Descending)
++    }
++    foreach ($s in $Script:SecretsSorted) {
+         if ($Text.Contains($s)) { $Text = $Text.Replace($s, '*****') }
+     }
+     return $Text
+@@ -224,7 +248,15 @@
  
      if ($Script:LogFile) {
          try {
@@ -57,7 +86,7 @@
              if ($Level -eq 'WARN' -or $Level -eq 'ERROR') {
                  [System.IO.File]::AppendAllText($Script:ErrLogFile, $line + "`r`n", $Script:Utf8Bom)
              }
-@@ -297,7 +322,11 @@
+@@ -297,7 +329,11 @@
      $Script:ErrorCount++
      $ex = $Err.Exception
      Write-Log "$Context" ERROR
@@ -70,18 +99,15 @@
      Write-Log "  Тип исключения    : $($ex.GetType().FullName)" ERROR
      $inner = $ex.InnerException
      $depth = 0
-@@ -322,6 +351,10 @@
+@@ -322,6 +358,7 @@
  # ---------------------------------------------------------------------------
  # Вспомогательные функции
  # ---------------------------------------------------------------------------
-+# ---------------------------------------------------------------------------
-+# Чтение конфигурации и служебные преобразования (имена, размеры, даты)
-+# ---------------------------------------------------------------------------
 +
  function Get-Opt {
      param($Obj, [string]$Name, $Default = $null)
      if ($null -ne $Obj -and $null -ne $Obj.PSObject.Properties[$Name]) {
-@@ -458,6 +491,10 @@
+@@ -458,6 +495,10 @@
      return '"' + $escaped + '"'
  }
  
@@ -92,7 +118,79 @@
  function Invoke-External {
      param(
          [Parameter(Mandatory)][string]$FilePath,
-@@ -720,6 +757,10 @@
+@@ -549,32 +590,46 @@
+         if (Test-Path -LiteralPath $configured -PathType Leaf) { return (Resolve-Path -LiteralPath $configured).Path }
+         Write-Log "Путь к '$Name' из конфига не существует: $configured. Ищу автоматически." WARN
+     }
+-    if ($Name -eq '1cv8') { return (Find-OneCPlatform) }
+-    foreach ($candidate in @("$Name.exe", $Name)) {
+-        $cmd = Get-Command $candidate -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+-        if ($cmd) { return $cmd.Path }
+-    }
+-    $pf = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432) | Where-Object { $_ } | Select-Object -Unique
+-    $patterns = New-Object System.Collections.Generic.List[string]
+-    foreach ($p in $pf) {
+-        $patterns.Add("$p\MySQL\*\bin\$Name.exe")
+-        $patterns.Add("$p\MariaDB*\bin\$Name.exe")
+-        $patterns.Add("$p\PostgreSQL\*\bin\$Name.exe")
+-        $patterns.Add("$p\Microsoft SQL Server\Client SDK\ODBC\*\Tools\Binn\$Name.exe")
+-        $patterns.Add("$p\Microsoft SQL Server\*\Tools\Binn\$Name.exe")
+-        $patterns.Add("$p\SqlCmd\$Name.exe")
+-        $patterns.Add("$p\7-Zip\$Name.exe")
+-        $patterns.Add("$p\WinRAR\$Name.exe")
+-        $patterns.Add("$p\WinSCP\$Name.exe")
+-        $patterns.Add("$p\rclone\$Name.exe")
+-    }
+-    $patterns.Add("C:\xampp\mysql\bin\$Name.exe")
+-    $patterns.Add("C:\OpenServer\modules\database\*\bin\$Name.exe")
+-    foreach ($pat in $patterns) {
+-        $f = Get-ChildItem -Path $pat -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+-        if ($f) { return $f.FullName }
++    # Автопоиск дорогой: Get-Command и до нескольких десятков масок
++    # Get-ChildItem по Program Files. За время одного запуска результат не
++    # меняется - кэшируем (включая «не найдено»): повторные вызовы на слабой
++    # машине экономят секунды. Путь из конфига проверяется до кэша, поэтому
++    # предупреждение «путь не существует» по-прежнему пишется при каждом вызове.
++    $cacheKey = "auto:$Name"
++    if ($Script:ToolCache.ContainsKey($cacheKey)) { return $Script:ToolCache[$cacheKey] }
++    $found = $null
++    if ($Name -eq '1cv8') {
++        $found = Find-OneCPlatform
++    } else {
++        foreach ($candidate in @("$Name.exe", $Name)) {
++            $cmd = Get-Command $candidate -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
++            if ($cmd) { $found = $cmd.Path; break }
++        }
++        if (-not $found) {
++            $pf = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432) | Where-Object { $_ } | Select-Object -Unique
++            $patterns = New-Object System.Collections.Generic.List[string]
++            foreach ($p in $pf) {
++                $patterns.Add("$p\MySQL\*\bin\$Name.exe")
++                $patterns.Add("$p\MariaDB*\bin\$Name.exe")
++                $patterns.Add("$p\PostgreSQL\*\bin\$Name.exe")
++                $patterns.Add("$p\Microsoft SQL Server\Client SDK\ODBC\*\Tools\Binn\$Name.exe")
++                $patterns.Add("$p\Microsoft SQL Server\*\Tools\Binn\$Name.exe")
++                $patterns.Add("$p\SqlCmd\$Name.exe")
++                $patterns.Add("$p\7-Zip\$Name.exe")
++                $patterns.Add("$p\WinRAR\$Name.exe")
++                $patterns.Add("$p\WinSCP\$Name.exe")
++                $patterns.Add("$p\rclone\$Name.exe")
++            }
++            $patterns.Add("C:\xampp\mysql\bin\$Name.exe")
++            $patterns.Add("C:\OpenServer\modules\database\*\bin\$Name.exe")
++            foreach ($pat in $patterns) {
++                $f = Get-ChildItem -Path $pat -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
++                if ($f) { $found = $f.FullName; break }
++            }
++        }
+     }
+-    return $null
++    $Script:ToolCache[$cacheKey] = $found
++    return $found
+ }
+ 
+ function Find-OneCPlatform {
+@@ -720,6 +775,10 @@
      return (Join-Path $desktop (Get-SafeName $rootName))
  }
  
@@ -103,7 +201,7 @@
  function Import-BackupConfig([string]$Path) {
      Write-Log "Чтение конфигурации: $Path"
      if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-@@ -803,8 +844,18 @@
+@@ -803,8 +862,18 @@
          $ftpOn = $false
          try { $ftpOn = Get-Bool $ftp 'Enabled' $false } catch { $problems.Add("Ftp: $($_.Exception.Message)") }
          if ($ftpOn) {
@@ -124,7 +222,7 @@
          }
      }
      $ret = Get-Opt $cfg 'Retention' $null
-@@ -849,6 +900,10 @@
+@@ -849,6 +918,10 @@
      return $d
  }
  
@@ -135,46 +233,45 @@
  function Initialize-WorkDir {
      $configured = [string](Get-Opt $Script:Cfg 'WorkDir' '')
      if ($configured) {
-@@ -929,6 +984,10 @@
+@@ -929,6 +1002,7 @@
  # ---------------------------------------------------------------------------
  # FTP
  # ---------------------------------------------------------------------------
-+# ---------------------------------------------------------------------------
-+# FTP: подключение, выгрузка файлов и ротация на сервере
-+# ---------------------------------------------------------------------------
 +
  function Get-FtpErrorText([Exception]$Ex) {
      $e = $Ex
      while ($null -ne $e) {
-@@ -1220,6 +1279,10 @@
+@@ -1220,6 +1294,7 @@
  # ---------------------------------------------------------------------------
  # Выбор баз
  # ---------------------------------------------------------------------------
-+# ---------------------------------------------------------------------------
-+# Выбор баз и создание копий по типам СУБД (MySQL, PostgreSQL, MSSQL, файлы, 1С)
-+# ---------------------------------------------------------------------------
 +
  function Select-Databases {
      param([string[]]$Available, $Job, [string[]]$SystemDbs, $JobResult)
      $wanted = @(Get-Opt $Job 'Databases' @('*'))
-@@ -1270,6 +1333,16 @@
+@@ -1270,6 +1345,21 @@
      return "ssl-mode=REQUIRED`r`n"
  }
  
 +function Get-MySqlClientVer([string]$mysql) {
 +    # Версия клиента нужна и в бэкапе, и в восстановлении: от неё зависит
 +    # TLS-строка конфига и сверка семейства mysql/mysqldump.
++    # mysql --version - запуск процесса; за один запуск версия не меняется,
++    # поэтому успешный ответ кэшируем. Ошибки не кэшируем: повторная попытка
++    # сохраняет диагностику.
++    if ($Script:MySqlVerCache.ContainsKey($mysql)) { return $Script:MySqlVerCache[$mysql] }
 +    $r = Invoke-External -FilePath $mysql -Arguments @('--version') -TimeoutSec 30
 +    if ($r.ExitCode -ne 0) { Assert-ExternalOk $r 'mysql --version' }
 +    $ver = ($r.StdOut + ' ' + $r.StdErr).Trim()
 +    if (-not $ver) { throw 'mysql --version не вернул сведения о версии.' }
++    $Script:MySqlVerCache[$mysql] = $ver
 +    return $ver
 +}
 +
  function Invoke-MySqlJob($Job, [string]$RunDir, $JobResult) {
      $hint = 'Установите MySQL Shell/Server или MariaDB клиент (нужны mysql.exe и mysqldump.exe).'
      $mysql = Get-RequiredTool 'mysql' $hint
-@@ -1283,10 +1356,7 @@
+@@ -1283,10 +1373,7 @@
      $dumpVer = ($ver.StdOut + ' ' + $ver.StdErr).Trim()
      if (-not $dumpVer) { throw 'mysqldump --version не вернул сведения о версии.' }
      Write-Log "  Версия mysqldump: $dumpVer" DEBUG
@@ -186,7 +283,7 @@
      Write-Log "  Версия mysql: $mysqlClientVer" DEBUG
      $isMariaDbDump = $dumpVer -match '(?i)MariaDB'
      $isMariaDbClient = $mysqlClientVer -match '(?i)MariaDB'
-@@ -1750,15 +1820,21 @@
+@@ -1750,15 +1837,21 @@
      } finally { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }
  }
  
@@ -211,7 +308,7 @@
          Write-Log "  Файловая база найдена: $path (режим: копия файла 1Cv8.1CD, платформа 1С не нужна)" OK
          Invoke-OneCFileCopy $Job $path $RunDir $JobResult
          return
-@@ -1774,9 +1850,7 @@
+@@ -1774,9 +1867,7 @@
          $label = "$srv\$($Job.Ref)"
      } else {
          $path = ([string]$Job.BasePath).TrimEnd('\')
@@ -222,51 +319,39 @@
          Write-Log "  Файловая база найдена: $path" OK
          $label = $path
      }
-@@ -1808,6 +1882,10 @@
+@@ -1808,6 +1899,7 @@
  # ---------------------------------------------------------------------------
  # Архивирование и контрольные суммы
  # ---------------------------------------------------------------------------
-+# ---------------------------------------------------------------------------
-+# Сжатие, контрольные суммы и ротация локальных копий
-+# ---------------------------------------------------------------------------
 +
  function New-BackupArchive([string]$SourceDir, [string]$ArchiveBase, [string]$Password) {
      $srcFiles = @(Get-ChildItem -LiteralPath $SourceDir -Recurse -File -Force)
      $srcSize = ($srcFiles | Measure-Object -Property Length -Sum).Sum
-@@ -1955,6 +2033,10 @@
+@@ -1955,6 +2047,7 @@
  # ---------------------------------------------------------------------------
  # Выполнение одного задания
  # ---------------------------------------------------------------------------
-+# ---------------------------------------------------------------------------
-+# Основной цикл задания: Invoke-BackupJob (дамп → проверка → публикация)
-+# ---------------------------------------------------------------------------
 +
  function Invoke-BackupJob($Job, [int]$Index = 1, [int]$Total = 1) {
      $Script:UsedNames = @{}
      $name = [string]$Job.Name
-@@ -2259,6 +2341,10 @@
+@@ -2259,6 +2352,7 @@
  # ---------------------------------------------------------------------------
  # Состояние: когда каждое задание последний раз прошло успешно
  # ---------------------------------------------------------------------------
-+# ---------------------------------------------------------------------------
-+# Состояние прошлого запуска и уведомления (Telegram, почта, контроль давности)
-+# ---------------------------------------------------------------------------
 +
  function Get-StatePath([string]$LogDir) { return (Join-Path $LogDir '_state.json') }
  
  function Read-State([string]$LogDir) {
-@@ -2463,6 +2549,10 @@
+@@ -2463,6 +2557,7 @@
  # ---------------------------------------------------------------------------
  # Восстановление из резервной копии
  # ---------------------------------------------------------------------------
-+# ---------------------------------------------------------------------------
-+# Проверка копий и восстановление (все типы, замена с откатом)
-+# ---------------------------------------------------------------------------
 +
  function Get-ArchiveHashCheck([string]$Archive) {
      if (Test-Path -LiteralPath $Archive -PathType Container) {
          $hf = Join-Path $Archive '_checksums.sha256'
-@@ -2664,10 +2754,7 @@
+@@ -2664,10 +2759,7 @@
  
  function Restore-MySql($Job, [string]$Dir, $Items, $Res) {
      $mysql = Get-RequiredTool 'mysql' 'Установите клиент MySQL/MariaDB (mysql.exe).'
@@ -278,7 +363,7 @@
      $port = [int](Get-Opt $Job 'Port' 3306)
      $hostName = [string]$Job.Host
      $timeout = [int](Get-Opt $Job 'TimeoutSec' 14400)
-@@ -3307,6 +3394,10 @@
+@@ -3307,6 +3399,10 @@
  # ---------------------------------------------------------------------------
  $Script:EncMagic = 'DBBKENC1'
  
@@ -289,7 +374,7 @@
  function Get-EncKeys([string]$Password, [byte[]]$Salt) {
      $kdf = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($Password, $Salt, 200000)
      try { $k = $kdf.GetBytes(64) } finally { $kdf.Dispose() }
-@@ -3412,6 +3503,10 @@
+@@ -3412,6 +3508,10 @@
  $Script:CloudReady = $false
  $Script:CloudFailed = $false
  
@@ -300,7 +385,7 @@
  function Get-CloudTitle([string]$Kind) {
      switch ($Kind) {
          'yandex' { 'Яндекс Диск' } 'webdav' { 'WebDAV' } 's3' { 'S3' } 'sftp' { 'SFTP' } 'rclone' { 'rclone' } default { $Kind }
-@@ -3943,6 +4038,10 @@
+@@ -3943,6 +4043,10 @@
      return $del.ToArray()
  }
  
@@ -311,18 +396,15 @@
  function Get-ChainsPath([string]$Safe) { return (Join-Path (Join-Path $Script:BackupRoot $Safe) '_chains.json') }
  
  function Read-Chains([string]$Safe) {
-@@ -4055,6 +4154,10 @@
+@@ -4055,6 +4159,7 @@
  # ---------------------------------------------------------------------------
  # История запусков (для недельной сводки)
  # ---------------------------------------------------------------------------
-+# ---------------------------------------------------------------------------
-+# История запусков, недельная сводка и еженедельная проверка последних копий
-+# ---------------------------------------------------------------------------
 +
  function Get-HistoryPath([string]$LogDir) { return (Join-Path $LogDir '_history.json') }
  
  function Read-History([string]$LogDir) {
-@@ -4159,11 +4262,42 @@
+@@ -4159,11 +4264,42 @@
  # ---------------------------------------------------------------------------
  # Плановая проверка: последняя копия каждого задания восстанавливается во временную базу
  # ---------------------------------------------------------------------------
@@ -366,18 +448,15 @@
      foreach ($j in @($Script:Cfg.Jobs)) {
          $n = [string]$j.Name
          if ($wanted.Count -gt 0 -and $wanted -notcontains $n) { continue }
-@@ -4203,6 +4337,10 @@
+@@ -4203,6 +4339,7 @@
  # ---------------------------------------------------------------------------
  # 1С: копия файла базы 1Cv8.1CD и отключение пользователей серверной базы
  # ---------------------------------------------------------------------------
-+# ---------------------------------------------------------------------------
-+# 1С: теневые копии, служба rac и блокировка сеансов
-+# ---------------------------------------------------------------------------
 +
  function Test-IsAdmin {
      try { return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { return $false }
  }
-@@ -4523,9 +4661,10 @@
+@@ -4523,9 +4660,10 @@
  
      $jobsToRun = @($Script:Cfg.Jobs)
      if ($FtpOnly) { $jobsToRun = @(); Write-Log 'Режим проверки хранилищ (FTP и сетевая папка): задания не выполняются' }
@@ -390,7 +469,7 @@
      if ($wanted.Count -gt 0 -and -not $FtpOnly) {
          foreach ($w in $wanted) {
              if (-not ($jobsToRun | Where-Object { [string]$_.Name -eq $w })) { throw "Задание '$w' не найдено в конфиге" }
-@@ -4662,4 +4801,7 @@
+@@ -4662,4 +4800,7 @@
          $mutex.Dispose()
      }
  }
@@ -641,14 +720,14 @@
          } elseif ($msg -like '*Распаковка копии*') {
 -            $lblStage.Text = 'Распаковка копии...'
 +            $stageNew = 'Распаковка копии...'
-         }
++        }
 +        if ($null -eq $stageNew -and $lvl -ne 'DEBUG') {
 +            # Строка состояния вместо «просто загрузки»: показываем последнее
 +            # действие движка (чтение настроек, выгрузку архива, текст ошибки),
 +            # а внутри задания - вместе с его именем.
 +            $stageNew = $msg
 +            if ($st.JobLabel) { $stageNew = "$($st.JobLabel): $msg" }
-+        }
+         }
 +        if ($null -ne $stageNew) { $lblStage.Text = $stageNew }
          if ($msg -match 'Код выхода: (\d)') { $st.Exit = [int]$Matches[1] }
          $it = @{ T = $t; L = $lvl; M = $msg; Head = $isHead }
@@ -962,7 +1041,26 @@
      } catch { try { Fit-ListViewLastColumn $lvOv } catch { } }
  }
  $lvOv.Add_Resize({ & $fitOvCols })
-@@ -2910,7 +3100,7 @@
+@@ -2823,18 +3013,6 @@
+     return @($out)
+ }
+ 
+-function Get-FoundKindTitle([string]$Kind) {
+-    switch ($Kind) {
+-        'MySQL' { return 'MySQL' }
+-        'MariaDB' { return 'MariaDB' }
+-        'PostgreSQL' { return 'PostgreSQL' }
+-        'MSSQL' { return 'Microsoft SQL Server' }
+-        'OneC' { return '1С (файловая)' }
+-        'File' { return 'Файловая база' }
+-        default { return $Kind }
+-    }
+-}
+-
+ function Set-FoundStatus([string]$Text, $Color = $null) {
+     if ($null -eq $Color) { $Color = $Script:C.Gray }
+     try { $lblFoundStatus.Text = $Text; $lblFoundStatus.ForeColor = $Color } catch { }
+@@ -2910,7 +3088,7 @@
          # при сбое оформления карточек найденные базы оставались невидимыми.
          $mainError = ''
          try { Update-MainList } catch { $mainError = $_.Exception.Message }
@@ -971,7 +1069,7 @@
  
          if ($mainError) {
              Set-FoundStatus "Найдено баз: $n, но главный список не удалось обновить: $mainError" $Script:C.Red
-@@ -2947,10 +3137,13 @@
+@@ -2947,10 +3125,13 @@
      }
  }
  
@@ -987,7 +1085,7 @@
          if ([string]$j.Type -ne $t) { continue }
          if ($t -eq 'OneC') {
              if ([string]$j.BaseKind -eq 'Server') {
-@@ -3138,6 +3331,16 @@
+@@ -3138,6 +3319,16 @@
  function Get-MainDbRows {
      $rows = New-Object System.Collections.Generic.List[object]
      $used = New-Object System.Collections.Generic.List[object]
@@ -1004,7 +1102,7 @@
      # Каждая найденная запись строится изолированно. Раньше одна повреждённая
      # или неполная запись могла вызвать исключение и оборвать создание ВСЕГО
      # списка: обнаружение завершалось, а таблица оставалась пустой. Теперь
-@@ -3145,7 +3348,10 @@
+@@ -3145,7 +3336,10 @@
      foreach ($f in @($Script:FoundItems)) {
          if ($null -eq $f) { continue }
          try {
@@ -1016,7 +1114,7 @@
              if ($j) { [void]$used.Add($j) }
              $status = [string]$f.Status
              if (-not $status) { $status = 'Найдена' }
-@@ -3360,6 +3566,7 @@
+@@ -3360,6 +3554,7 @@
  }
  
  function Update-Overview {
@@ -1024,7 +1122,7 @@
      $root = Get-BackupRoot
      $exists = Test-Path -LiteralPath $root
      $cardFolder.Value.Text = $root
-@@ -3382,7 +3589,7 @@
+@@ -3382,7 +3577,7 @@
              $cardNext.Value.ForeColor = $Script:C.Amber
          }
      }
@@ -1033,7 +1131,7 @@
  }
  
  # Контекстное меню связывает основные действия с конкретной выбранной базой.
-@@ -3548,13 +3755,16 @@
+@@ -3548,13 +3743,16 @@
  $chkFtp.Font = $Script:FontBold
  $rFtpOn = Add-Row $ftpGrid 'Выгрузка на FTP' $chkFtp 'Копии всегда сохраняются на этом компьютере. FTP - вторая копия на случай поломки диска, вируса-шифровальщика и т.п.' -Bold
  $tbFtpHost = New-TextBox 380
@@ -1053,7 +1151,7 @@
  $tbFtpDir = New-TextBox 380
  $rFtpDir = Add-Row $ftpGrid 'Папка на сервере' $tbFtpDir 'Например /backups/office. Будет создана автоматически.'
  $chkSsl = New-Check 'Шифровать соединение (FTPS) - если сервер поддерживает'
-@@ -3562,7 +3772,7 @@
+@@ -3562,7 +3760,7 @@
  $chkIgnoreCert = New-Check 'Не проверять сертификат сервера (только для своей локальной сети)'
  $optPanel = New-Ctl FlowLayoutPanel @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false }
  $optPanel.Controls.AddRange(@($chkSsl, $chkPassive, $chkIgnoreCert))
@@ -1062,7 +1160,7 @@
  $numFtpRet = New-Number 0 3650 30
  $rFtpRet = Add-Row $ftpGrid 'Хранить копии на FTP, дней' $numFtpRet '0 - никогда не удалять. Последние копии (см. раздел «Папка и хранение копий») не удаляются никогда.'
  $numFtpSpeed = New-Number 0 1000000 0 110
-@@ -3571,7 +3781,7 @@
+@@ -3571,7 +3769,7 @@
  $chkTranslit = New-Check 'Писать русские имена файлов латиницей (рекомендуется)'
  $opt2 = New-Ctl FlowLayoutPanel @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false }
  $opt2.Controls.AddRange(@($chkFtpLogs, $chkTranslit))
@@ -1071,7 +1169,7 @@
  $btnFtpTest = New-Button 'Проверить подключение к FTP' 0 'accent'
  $rFtpTest = Add-Row $ftpGrid '' $btnFtpTest 'Проверка входа, создания папки, записи и удаления тестового файла.'
  $ftpScroll.Controls.Add($ftpGrid)
-@@ -3592,7 +3802,7 @@
+@@ -3592,7 +3790,7 @@
      $tbFtpUser.Text = [string]$x.User
      $tbFtpPass.Text = ''
      if ($x.Password) { $rFtpPass.Hint.Text = 'Пароль сохранён (зашифрован). Оставьте поле пустым, чтобы не менять.' }
@@ -1080,7 +1178,7 @@
      $tbFtpDir.Text = [string]$x.RemoteDir
      $chkSsl.Checked = Get-BoolOr $x.UseSsl $false
      $chkPassive.Checked = Get-BoolOr $x.Passive $true
-@@ -3610,6 +3820,18 @@
+@@ -3610,6 +3808,18 @@
      $x['Host'] = ($tbFtpHost.Text.Trim() -replace '^(ftps?://)', '').TrimEnd('/')
      $x['Port'] = [int]$numFtpPort.Value
      $x['User'] = $tbFtpUser.Text.Trim()
@@ -1099,7 +1197,7 @@
      if ($tbFtpPass.Text) {
          $x['Password'] = Protect-Secret $tbFtpPass.Text
          $tbFtpPass.Text = ''
-@@ -3635,6 +3857,25 @@
+@@ -3635,6 +3845,25 @@
          [void](Invoke-BackendUi -ExtraArgs @('-TestOnly', '-FtpOnly') -Title 'Проверка подключения к FTP' -IsTest $true -Owner $main -ShotName 'test-ftp')
      })
  
@@ -1125,7 +1223,7 @@
  # ===========================================================================
  # Раздел: Облачное хранение
  # ===========================================================================
-@@ -3690,7 +3931,7 @@
+@@ -3690,7 +3919,7 @@
  $numClSpeed = New-Number 0 1000000 0 110
  $rClSpeed = Add-Row $clGrid 'Ограничить скорость, КБ/с' $numClSpeed '0 - без ограничения.'
  $chkClLogs = New-Check 'Выгружать отчёты (логи) в облако'
@@ -1134,7 +1232,7 @@
  $btnClTest = New-Button 'Проверить подключение' 0 'accent'
  $rClTest = Add-Row $clGrid '' $btnClTest 'Проверка входа, создания папки, записи и удаления тестового файла.'
  $clScroll.Controls.Add($clGrid)
-@@ -3854,14 +4095,14 @@
+@@ -3854,14 +4083,14 @@
  $numFree = New-Number 0 10000 5
  $rFree = Add-Row $stGrid 'Минимум свободного места, ГБ' $numFree 'Если на диске меньше - бэкап не начнётся, в отчёте будет понятная ошибка.'
  $chkCompress = New-Check 'Сжимать копии в архив (экономит место и время выгрузки)'
@@ -1152,7 +1250,7 @@
  
  $chkCopy = New-Check 'Дополнительно сохранять копии в сетевую папку или на другой диск'
  $chkCopy.Font = $Script:FontBold
-@@ -4223,7 +4464,7 @@
+@@ -4223,7 +4452,7 @@
  
  $chkTg = New-Check 'Присылать сообщения в Telegram'
  $chkTg.Font = $Script:FontBold
@@ -1161,7 +1259,7 @@
  $tbTgToken = New-PasswordBox
  $tbTgToken.Width = 380
  $rTgToken = Add-Row $ntGrid 'Токен бота' $tbTgToken 'Как получить: в Telegram найдите @BotFather, отправьте /newbot, придумайте имя - он пришлёт токен вида 123456789:AAE.... Хранится в зашифрованном виде.'
-@@ -4232,7 +4473,7 @@
+@@ -4232,7 +4461,7 @@
  
  $chkMail = New-Check 'Присылать письма на почту'
  $chkMail.Font = $Script:FontBold
@@ -1170,7 +1268,7 @@
  $tbSmtp = New-TextBox 260
  $numSmtpPort = New-Number 1 65535 587 80
  $chkSmtpSsl = New-Check 'Шифрование (STARTTLS)' $true
-@@ -4257,7 +4498,7 @@
+@@ -4257,7 +4486,7 @@
  $chkTray = New-Check 'Показывать значок возле часов (зелёный - всё хорошо, красный - ошибка)'
  $rTray = Add-Row $ntGrid 'Значок на панели задач' $chkTray 'Значок запускается вместе с Windows. По нему видно состояние последнего бэкапа, при ошибке появляется всплывающее сообщение. Правой кнопкой мыши - быстрые действия.'
  $btnNtTest = New-Button 'Отправить проверочное сообщение' 0 'accent'
@@ -1179,7 +1277,7 @@
  $ntScroll.Controls.Add($ntGrid)
  $tabNotify.Controls.Add($ntScroll)
  
-@@ -4362,7 +4603,7 @@
+@@ -4362,7 +4591,7 @@
  }
  $dayPanel = New-Ctl FlowLayoutPanel @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false }
  $dayPanel.Controls.AddRange(@($rbDaily, $rbDays, $daysLine))
@@ -1188,7 +1286,7 @@
  $chkLoggedOff = New-Check 'Выполнять, даже если я не вошёл в Windows'
  $rLoggedOff = Add-Row $scGrid 'Когда я не в системе' $chkLoggedOff 'Понадобится ввести пароль Windows. Без этой галочки бэкап выполняется, только пока вы вошли в систему (экран можно заблокировать).'
  $numRetries = New-Number 0 5 1 60
-@@ -4469,9 +4710,9 @@
+@@ -4469,9 +4698,9 @@
  $rsPanel = New-Ctl Panel @{ Dock = 'Bottom'; Height = 250 }
  $rsGrid = New-Grid 190
  $lblRsSel = New-Ctl Label @{ AutoSize = $true; MaximumSize = (Sz 640 0); Text = 'Выберите копию в списке выше.'; ForeColor = $Script:C.Gray }
@@ -1200,7 +1298,7 @@
  $rbRsNew = New-Ctl RadioButton @{ Text = 'В новую базу:'; AutoSize = $true; Checked = $true; Margin = (Pad 3 6 3 3) }
  $tbRsName = New-TextBox 260
  $rbRsOver = New-Ctl RadioButton @{ Text = 'Заменить существующую (осторожно)'; AutoSize = $true; Margin = (Pad 16 6 3 3) }
-@@ -5039,13 +5280,129 @@
+@@ -5039,13 +5268,129 @@
      [void]$f.ShowDialog($main)
      if ($Script:WizResult) {
          Write-StorageTab
@@ -1331,7 +1429,7 @@
  $main.Add_Shown({
          $Script:UiReady = $true
          $Script:AllowTaskQuery = $true
-@@ -5061,7 +5418,7 @@
+@@ -5061,7 +5406,7 @@
          # фоновое сканирование. Главное окно к этому моменту уже открыто.
          try { $Script:FoundItems = @(Read-DiscoveryCache) } catch { }
          try { Update-MainList } catch { $Script:SelfTestLog.Add("[MAINLIST] $($_.Exception.Message)") }
@@ -1351,7 +1449,7 @@
  Версия 1.3.2: усилены проверки безопасности SFTP и временной рабочей папки, проверка сертификата SQL Server по умолчанию не отключается; добавлены настройки TLS для MySQL/PostgreSQL. Доработан интерфейс — тёмная тема, компактный главный экран с основными действиями и тремя карточками, выдвижная панель настроек по кнопке с шестерёнкой вместо постоянного бокового меню. На главном экране сразу показываются все найденные базы с отдельной галочкой «Резервировать», а при ручном запуске можно выбрать папку для копий. Добавлены выбор основной папки хранения, автоматическая загрузка индивидуальных настроек, мастер первоначальной настройки, ускорен запуск. Все возможности предыдущих версий сохранены.
  
  ## Изменения интерфейса, логики отображения и производительности
-@@ -456,4 +458,45 @@
+@@ -456,4 +458,54 @@
  - восстановление с заменой не уничтожает прежние данные до успешной загрузки новых; опись копии (пути, метка времени) проверяется на подмену;
  - ZIP проверяется по SHA-256 каждого файла (встроенная распаковка .NET не проверяет CRC); скрытые файлы теперь архивируются, проверяются и восстанавливаются;
  - обнаружение: клиенты ищутся и в стандартных каталогах, запросы идут с таймаутом без ожидания пароля, ошибки клиента не попадают в список баз, быстрая проверка не выдаёт «Найдена» за подтверждённую; SQLite, Access и DBF определяются по заголовку файла в просматриваемых папках;
@@ -1399,6 +1497,15 @@
 +- **Окно результатов показывает полный список ошибок.** Многострочные сообщения (например, список проблем конфигурации) выводятся построчно — видно, что именно исправить, а не только «найдены ошибки (2):» без деталей.
 +- **Строка состояния в окне запуска вместо «просто загрузки».** Верх окна показывает текущее действие: чтение настроек, проверка папки, проверка сервера и порта, имя выполняемого задания и последняя операция движка. После чтения настроек полоса прогресса переключается с бегущей на счётную — по числу заданий.
 +- **Настройки FTP не сохраняются неполными.** Если включить FTP без адреса или логина, при сохранении галка снимается с предупреждением — такой конфиг не попадёт в файл.
++
++## Чистка кода и новые оптимизации
++
++- **Убран мусор предыдущих правок.** В движке были9 случаев, когда подряд стояли два заголовка одной секции (старый и новый) — оставлены оригинальные заголовки. Удалена неиспользуемая функция `Get-FoundKindTitle` (не вызывалась нигде).
++- **Поиск утилит кэшируется.** `mysqldump`, `7z`, `WinSCP`, `1cv8` и другие раньше искались заново при каждом обращении: обход PATH и до нескольких десятков масок по папкам Program Files. Теперь результат (включая «не найдено») кэшируется на время запуска — на слабом диске это секунды на каждую утилиту.
++- **Версия mysql опрашивается один раз.** `mysql --version` раньше запускался заново при каждом задании и каждом восстановлении; успешный ответ кэшируется на весь запуск.
++- **Журнал пишется быстрее.** Скрытие паролей в каждой строке лога больше не сортирует список секретов заново — порядок «сначала длинные» берётся из кэша.
++
++Проверено статически: pslint — 14 файлов, 348 функций, 0 замечаний; регулярные пины test-package-integrity проходят; UTF-8 BOM + LF сохранены.
 --- a/AUDIT-REPORT.md
 +++ b/AUDIT-REPORT.md
 @@ -1,4 +1,4 @@
@@ -1407,7 +1514,7 @@
  
  ## 0. Главное: что проверялось и чем
  
-@@ -203,3 +203,154 @@
+@@ -203,3 +203,190 @@
  
  - Windows PowerShell 5.1 Parser API для каждого `.ps1`; исполнение `tests/test-*.ps1`; запуск WinForms; клики/потоки/DPI/доступность; фактические ACL на Windows; Планировщик; реальное резервное копирование и восстановление для MySQL/MariaDB, PostgreSQL, SQL Server, SQLite, Access/DBF и 1С; SFTP/FTPS/rclone; проверка TLS на сетевом уровне; нагрузочное тестирование и поведение после внезапного завершения процесса.
  - В текущем повторном аудите дополнительно сверены параметры SFTP HostKey, TLS MySQL/MariaDB и sqlcmd с документацией поставщиков. Эти внешние документы уточняют контракт параметров, но не заменяют интеграционные испытания на Windows. Следовательно, эта сборка прошла статическую инженерную проверку, но **не является подтверждённой эксплуатационными испытаниями Windows-сборкой**.
@@ -1562,6 +1669,42 @@
 +- Итог по пинам: ни один тестовый литерал не удалён и не изменён этой правкой.
 +
 +**НЕ проверено:** открытие окон, реальный запуск бэкапа с пустым FTP, показ предупреждения при сохранении, поведение полосы прогресса на Windows.
++
++## 19. Полная диагностика: чистка кода и новые оптимизации (18.12.2026)
++
++**Статус: ИЗМЕНЕНО, НЕ ПРОВЕРЕНО запуском.** Запрошен полный разбор: где ещё можно оптимизировать и убрать «мусор надписей других ИИ».
++
++### Что проверено и чисто (вмешательство не потребовалось)
++
++- TODO/FIXME/HACK, эмодзи, англоязычные комментарии, markdown-артефакты, повторяющиеся комментарии, первое лицо («мы»), строки-заглушки — не найдены.
++- Дубликаты строк кода — только штатные повторы в разных функциях (Stopwatch, New-Object в обработчиках), объединять нельзя/нецелесообразно.
++- `Update-Header` не «наращивает» текст (`=` перед `+=` сбрасывает), `Get-TaskState` кэшируется на30 с, `Test-Dirty`/`Get-ConfigJson` вызываются только по действию пользователя, `Update-Overview` не пересоздаёт контролы, таймеры: журнал —500 мс, обнаружение —800 мс, трей —60 с.
++- `Get-FreeBytes`/`Test-FreeSpace` используют `DriveInfo` (без медленного WMI), `Get-RequiredTool` уже имел кэш `$Script:ToolCache`.
++- Отклонено как рискованное без Windows-проверки: параллелизация DNS/ping/TCP в `Test-RemoteHost`, ленивое создание страниц интерфейса, повторное использование `Get-ChildItem` в `Invoke-BackupJob`, кросс-файловые дубли (ограничение тестов).
++
++### Мусор предыдущих правок — удалён
++
++1. **9 двойных заголовков секций в `Backup-Databases.ps1`**: блок «разделитель + заголовок + разделитель» сразу после себя же с другим текстом (например, `# FTP` и далее `# FTP: подключение, выгрузка файлов и ротация на сервере`). В исходной 1.3.2 таких пар нет — добавлены при правках. Оставлены оригинальные заголовки, удалены вторые блоки (18 строк).
++2. **`Get-FoundKindTitle` (`BackupManager.ps1`)** — функция не вызывалась ни в коде, ни в tests (проверено по всем5 файлам и tests/); дублировала `Get-MainTypeTitle`. Удалена целиком (−12 строк).
++
++### Новые оптимизации (поведение сохранено)
++
++1. **`Find-Tool` — кэш автопоиска** (`Backup-Databases.ps1`). Поиск без пути из конфига: `Get-Command` + до ~30 масок `Get-ChildItem` по Program Files (MySQL/MariaDB/PostgreSQL/SQL Server/7-Zip/WinRAR/WinSCP/rclone/xampp/OpenServer). Результат за один запуск не меняется — кэшируется под ключом `auto:<имя>` (включая `$null`). Путь из конфига проверяется ДО кэша, поэтому WARN «путь не существует» пишется при каждом вызове, как раньше. Для `1cv8` кэшируется результат `Find-OneCPlatform`. Прямые вызовы: утилиты1С/WinSCP по заданию, rar/7z при распаковке, режим `-ListTools`.
++2. **`Get-MySqlClientVer` — кэш успешного ответа** (`$Script:MySqlVerCache`, ключ — путь к mysql). `mysql --version` — запуск процесса на каждое задание и каждое восстановление; версия за запуск не меняется. Ошибки НЕ кэшируются (повторная попытка сохраняет диагностику). Пины `test-package-integrity` про `Invoke-MySqlJob`/`Restore-MySql` не затронуты.
++3. **`Hide-Secrets` — кэш сортировки** (`$Script:SecretsSorted`, инвалидация по счётчику). `Sort-Object Length -Descending` выполнялся на КАЖДУЮ строку журнала (Write-Log → Hide-Secrets). Семантика идентична: те же элементы, тот же порядок «сначала длинные»; счётчик меняется только при `Register-Secret` — кэш перестраивается. Пины `test-engine-safety` (маскировка, короткие секреты, URL-код) проходят: тест регистрирует секреты через `Register-Secret`, счётчик растёт, кэш перестраивается.
++
++### Что НЕ менялось
++
++Функционал, тексты интерфейса, логи, порядок проверок, состав файлов; не тронуты запрещённые зоны (двойной `Get-ChildItem` в `Invoke-BackupJob`, `Read-LogDelta`/буферы, `-RunStamp`, `-JobName`).
++
++### Проверено статически
++
++- `tools/pslint.py` по14 файлам: **348 функций** (было349 — удалена1), **0 замечаний**; UTF-8 BOM + LF14/14.
++- Сверка функций с HEAD: в `Backup-Databases.ps1` изменены ровно `Find-Tool`, `Get-MySqlClientVer`, `Hide-Secrets` (+2 строки глобального состояния и удаление9 заголовков вне функций); в `BackupManager.ps1` — удалена только `Get-FoundKindTitle`.
++- Регулярные пины `test-package-integrity` (SFTP/TLS/mysql-AST и др.,14 шт.) выполнены на Python против источников —0 падений.
++- Повторный поиск мёртвых функций (все5 файлов + tests/) — пусто; повторных заголовков —0.
++
++**НЕ проверено:** запуск на Windows, фактическое ускорение, поведение кэшей при реальных утилитах.
 --- a/tests/test-engine-safety.ps1
 +++ b/tests/test-engine-safety.ps1
 @@ -1,4 +1,4 @@
