@@ -1322,11 +1322,15 @@ function Show-RunWindow {
 
     $f = New-Ctl Form @{ Text = $Title; Size = (Sz 980 680); MinimumSize = (Sz 760 480); StartPosition = 'CenterParent'; Font = $Script:FontMain; ShowInTaskbar = ($null -eq $Owner) }
 
-    # Верх: стадия и прогресс
-    $top = New-Ctl Panel @{ Dock = 'Top'; Height = 78; Padding = (Pad 16 10 16 8); BackColor = $Script:C.Header }
+    # Верх: стадия, прогресс и живая строка сведений
+    $top = New-Ctl Panel @{ Dock = 'Top'; Height = 100; Padding = (Pad 16 10 16 8); BackColor = $Script:C.Header }
     $lblStage = New-Ctl Label @{ Text = 'Подготовка: чтение настроек...'; AutoSize = $false; AutoEllipsis = $true; Dock = 'Top'; Height = 28; Font = $Script:FontBig }
     $progress = New-Ctl ProgressBar @{ Dock = 'Top'; Height = 18; Style = 'Marquee'; MarqueeAnimationSpeed = 30 }
-    $top.Controls.Add($progress); $top.Controls.Add($lblStage)
+    # Строка под прогрессом: сколько идёт запуск, какое задание в работе и куда
+    # сохраняются копии. Окно показывает сведения и до первой строки журнала —
+    # раньше в первые секунды верх окна выглядел как пустая «загрузка».
+    $lblInfo = New-Ctl Label @{ Text = ''; AutoSize = $false; AutoEllipsis = $true; Dock = 'Top'; Height = 24; Font = $Script:FontHint; ForeColor = $Script:C.Gray }
+    $top.Controls.Add($lblInfo); $top.Controls.Add($progress); $top.Controls.Add($lblStage)
 
     # Итог (скрыт до окончания)
     $banner = New-Ctl Panel @{ Dock = 'Top'; Height = 62; Visible = $false; Padding = (Pad 16 8 16 8) }
@@ -1358,7 +1362,7 @@ function Show-RunWindow {
 
     $f.Controls.Add($rtbHolder); $f.Controls.Add($banner); $f.Controls.Add($top); $f.Controls.Add($bottom)
 
-    $st = @{ Items = (New-Object System.Collections.Generic.List[object]); Count = 0; Done = $false; LogPath = $ViewFile; Exit = -1; Jobs = 0; Offset = [long]0; Pending = ''; Decoder = [System.Text.Encoding]::UTF8.GetDecoder(); JobLabel = '' }
+    $st = @{ Items = (New-Object System.Collections.Generic.List[object]); Count = 0; Done = $false; LogPath = $ViewFile; Exit = -1; Jobs = 0; Offset = [long]0; Pending = ''; Decoder = [System.Text.Encoding]::UTF8.GetDecoder(); JobLabel = ''; Started = (Get-Date); JobPos = '' }
     if ($Run) { $st.LogPath = $Run.Log }
 
     $renderItem = {
@@ -1413,12 +1417,14 @@ function Show-RunWindow {
             if ($IsTest) { $verb = 'Проверка' }
             $stageNew = "$verb - задание $i из ${n}: $jn"
             $st.JobLabel = $stageNew
+            $st.JobPos = "$i из $n"
         } elseif ($msg -eq 'ИТОГИ') {
             $isHead = $true
             $progress.Style = 'Continuous'
             $progress.Value = $progress.Maximum
             $stageNew = 'Подведение итогов...'
             $st.JobLabel = ''
+            $st.JobPos = ''
         } elseif ($msg -match '^Конфигурация корректна, заданий: (\d+)$') {
             # Число заданий известно - переключаем полосу с бегущей на счётную:
             # до первого задания видно, что программа пошла дальше настроек.
@@ -1503,9 +1509,23 @@ function Show-RunWindow {
         if ($code -ge 2 -and -not $chkErr.Checked -and $st.Items.Count -gt 40) {
             $lblStage.Text = 'Завершено - включите «Показать только ошибки», чтобы быстро найти проблемы'
         }
+        if ($Run) {
+            $el = (Get-Date) - $st.Started
+            $elTxt = '{0}:{1:D2}' -f [int][math]::Floor($el.TotalMinutes), $el.Seconds
+            $lblInfo.Text = "Выполнено за $elTxt · записей журнала: $($st.Items.Count)"
+        }
     }
 
     $tick = {
+        # Живая строка сведений под прогрессом: время работы и позиция задания.
+        # Обновляется здесь же — интервал таймера (500 мс) не меняется.
+        $el = (Get-Date) - $st.Started
+        $elTxt = '{0}:{1:D2}' -f [int][math]::Floor($el.TotalMinutes), $el.Seconds
+        $info = "Прошло $elTxt"
+        if ($st.JobPos) { $info += " · Задание $($st.JobPos)" }
+        if ($st.Items.Count -eq 0) { $info += ' · ожидание журнала основного скрипта' }
+        elseif ($destInfo) { $info += " · копии: $destInfo" }
+        $lblInfo.Text = $info
         $path = $st.LogPath
         if ($Run -and -not (Test-Path -LiteralPath $path) -and (Test-Path -LiteralPath $Run.AltLog)) {
             $st.LogPath = $Run.AltLog; $path = $Run.AltLog
@@ -1586,8 +1606,14 @@ function Show-RunWindow {
 
     if ($Run) {
         $btnStop.Visible = $true
+        # Папка для строки сведений; до появления журнала таймер показывает
+        # «ожидание журнала основного скрипта», пока движок стартует.
+        $destInfo = ''
+        try { $destInfo = $(if ($RootOverride) { $RootOverride } else { Get-BackupRoot }) } catch { }
+        $lblInfo.Text = 'Подключение к журналу выполнения...'
         $timer.Start()
     } else {
+        $lblInfo.Visible = $false
         # Просмотр готового лога
         $btnStop.Visible = $false
         $lines = Read-LogLines $ViewFile
