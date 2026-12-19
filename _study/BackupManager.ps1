@@ -145,6 +145,8 @@ $Script:TypeHelp = @{
 3. Создайте пользователя для бэкапа (в консоли MySQL):
    CREATE USER 'backup'@'%' IDENTIFIED BY 'пароль';
    GRANT SELECT, SHOW VIEW, TRIGGER, LOCK TABLES, EVENT, PROCESS ON *.* TO 'backup'@'%';
+   Чтобы программа могла отключать пользователей перед копией (галка в настройках задания), добавьте:
+   GRANT CONNECTION_ADMIN ON *.* TO 'backup'@'%'; (MySQL 8+) или GRANT SUPER ON *.* (MySQL 5.x, MariaDB).
 На этом компьютере нужны mysql.exe и mysqldump.exe (раздел «Папка и хранение копий» покажет, найдены ли они).
 "@
     'PostgreSQL' = @"
@@ -153,6 +155,8 @@ $Script:TypeHelp = @{
 2. В pg_hba.conf добавьте строку:  host all backup 192.168.1.0/24 scram-sha-256
 3. Перезапустите службу и откройте в брандмауэре порт 5432.
 4. Пользователю нужны права на чтение всех таблиц (в PostgreSQL 14+ роль pg_read_all_data).
+   Чтобы программа могла отключать пользователей перед копией (галка в настройках задания),
+   нужны права суперпользователя или выданная роль pg_signal_backend.
 На этом компьютере нужен клиент PostgreSQL той же или более новой версии, что и сервер.
 "@
     'MSSQL' = @"
@@ -161,6 +165,8 @@ $Script:TypeHelp = @{
 2. Откройте к этой папке общий доступ (\\SRV-SQL\SQLBackup) для пользователя, под которым работает эта программа.
 3. Для подключения по сети включите TCP/IP в SQL Server Configuration Manager и службу SQL Server Browser.
 4. Пользователю SQL нужна роль db_backupoperator в каждой базе (или sysadmin).
+   Чтобы программа могла отключать пользователей перед копией (галка в настройках задания),
+   в этих базах нужна роль db_owner (право изменять базу).
 На этом компьютере нужен sqlcmd (Microsoft Command Line Utilities for SQL Server).
 "@
     'File' = @"
@@ -177,6 +183,7 @@ $Script:TypeHelp = @{
 2. Укажите пользователя 1С с правами администратора (если в базе есть пользователи).
 3. Для выгрузки нужен монопольный доступ: в момент бэкапа в базе никто не должен работать.
    Если сеансы установлены с блокировкой, укажите код разрешения (/UC).
+   Для серверной базы проще включить галку «Перед копией отключить пользователей от базы» (нужен RAS).
 4. Для файловой базы этот компьютер должен видеть её папку по сети (\\ИМЯ-ПК\Папка).
 "@
 }
@@ -1824,7 +1831,9 @@ function Show-JobEditor {
     if ("$($j.OneCMode)" -eq 'copy') { $rbModeCopy.Checked = $true } else { $rbModeDt.Checked = $true }
     $chkKick = New-Check 'Перед копией отключить пользователей от базы' (Get-BoolOr $j.KickUsers $false)
     $numKickWait = New-Number 0 60 (Get-IntOr $j.KickWaitMin 5) 60
-    $rows.Kick = Add-Row $grid 'Пользователи в базе' (New-Line @($chkKick, (New-Ctl Label @{ Text = 'предупредить за'; AutoSize = $true; Margin = (Pad 10 6 3 3) }), $numKickWait, (New-Ctl Label @{ Text = 'мин'; AutoSize = $true; Margin = (Pad 3 6 3 3) }))) 'Пользователи получат сообщение «Резервное копирование базы...», вход в базу блокируется, через указанное время оставшиеся сеансы завершаются. После копии блокировка снимается автоматически. Нужна служба администрирования 1С (RAS) на сервере.'
+    $lblKickWarn = New-Ctl Label @{ Text = 'предупредить за'; AutoSize = $true; Margin = (Pad 10 6 3 3) }
+    $lblKickMin = New-Ctl Label @{ Text = 'мин'; AutoSize = $true; Margin = (Pad 3 6 3 3) }
+    $rows.Kick = Add-Row $grid 'Пользователи в базе' (New-Line @($chkKick, $lblKickWarn, $numKickWait, $lblKickMin)) 'Пользователи получат сообщение «Резервное копирование базы...», вход в базу блокируется, через указанное время оставшиеся сеансы завершаются. После копии блокировка снимается автоматически. Нужна служба администрирования 1С (RAS) на сервере.'
     $tbRas = New-TextBox 260 ([string]$j.RasServer)
     $rows.Ras = Add-Row $grid 'Служба RAS' $tbRas 'Пусто - сервер 1С, порт 1545. Запуск RAS на сервере: ras.exe cluster --service (см. README).'
     $tbClUserJ = New-TextBox 200 ([string]$j.ClusterUser)
@@ -1859,7 +1868,7 @@ function Show-JobEditor {
         User = @('MySQL', 'PostgreSQL', 'MSSQL'); Pass = @('MySQL', 'PostgreSQL', 'MSSQL'); Dbs = @('MySQL', 'PostgreSQL', 'MSSQL'); Exclude = @('MySQL', 'PostgreSQL', 'MSSQL')
         Srv = @('MSSQL'); Share = @('MSSQL'); Source = @('File'); Masks = @('File'); Sub = @('File'); ShareUser = @('File'); SharePass = @('File')
         IbKind = @('OneC'); IbPath = @('OneC'); IbSrv = @('OneC'); IbRef = @('OneC'); IbUc = @('OneC')
-        IbMode = @('OneC'); Kick = @('OneC'); Ras = @('OneC'); ClAdm = @('OneC'); Diff = @('File', 'MSSQL')
+        IbMode = @('OneC'); Kick = @('OneC', 'MySQL', 'PostgreSQL', 'MSSQL'); Ras = @('OneC'); ClAdm = @('OneC'); Diff = @('File', 'MSSQL')
     }
     $visible.User += 'OneC'; $visible.Pass += 'OneC'
     $typeKeys = @($Script:TypeInfo.Keys)
@@ -1879,11 +1888,15 @@ function Show-JobEditor {
             Set-RowVisible $rows.Ras ($rbIbSrv.Checked -and $chkKick.Checked)
             Set-RowVisible $rows.ClAdm ($rbIbSrv.Checked -and $chkKick.Checked)
             $numKickWait.Enabled = $chkKick.Checked
+            $lblKickWarn.Visible = $true; $lblKickMin.Visible = $true; $numKickWait.Visible = $true
+            $rows.Kick.Hint.Text = 'Пользователи получат сообщение «Резервное копирование базы...», вход в базу блокируется, через указанное время оставшиеся сеансы завершаются. После копии блокировка снимается автоматически. Нужна служба администрирования 1С (RAS) на сервере.'
             $rows.User.Label.Text = 'Пользователь 1С'
             $rows.User.Hint.Text = 'Пользователь информационной базы с правами администратора. Пусто - если в базе нет пользователей.'
         } else {
             $rows.User.Label.Text = 'Пользователь базы'
             $rows.User.Hint.Text = 'Пользователь СУБД с правами на чтение (см. подсказку внизу окна).'
+            $lblKickWarn.Visible = $false; $lblKickMin.Visible = $false; $numKickWait.Visible = $false
+            $rows.Kick.Hint.Text = 'Программа завершит все соединения с выбранными базами перед началом копии и откроет вход сразу после создания бэкапа. Нужны права: MySQL - CONNECTION_ADMIN (8+) или SUPER; PostgreSQL - суперпользователь или роль pg_signal_backend; SQL Server - право изменять базу (db_owner). Если прав не хватит, в журнале будет предупреждение и копирование продолжится без отключения пользователей.'
         }
         $grid.ResumeLayout()
         $helpLbl.Text = $Script:TypeHelp[$t]
@@ -2014,6 +2027,7 @@ function Show-JobEditor {
             if ($o.Contains('Exclude')) { $o.Remove('Exclude') }
             if ($rbAll.Checked) { $o['Databases'] = @('*'); $o['Exclude'] = @(Split-List $tbExclude.Text) }
             else { $o['Databases'] = @(Split-List $tbDbs.Text); $o['Exclude'] = @() }
+            if ($chkKick.Checked) { $o['KickUsers'] = $true }
         }
         if ($t -in @('MySQL', 'PostgreSQL')) { $o['UseSsl'] = $chkDbSsl.Checked }
         if ($t -eq 'MSSQL') {

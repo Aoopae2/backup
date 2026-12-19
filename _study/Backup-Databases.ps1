@@ -1406,6 +1406,29 @@ function Invoke-MySqlJob($Job, [string]$RunDir, $JobResult) {
         $extra = @(Get-Opt $Job 'ExtraArgs' @())
         foreach ($db in $dbs) {
             $file = Join-Path $RunDir (Get-UniqueFileName $RunDir (Get-AsciiName $db) '.sql')
+            if (Get-Bool $Job 'KickUsers' $false) {
+                # Выгнать всех: завершаем соединения этой базы. Право на чужие
+                # сеансы - CONNECTION_ADMIN (MySQL 8+) или SUPER (5.x, MariaDB);
+                # при его отсутствии - предупреждение и обычная копия.
+                Write-Log "  [$db] отключение пользователей от базы..."
+                try {
+                    $dbL = $db -replace "'", "''"
+                    $q = "SELECT Id FROM information_schema.processlist WHERE Db = '$dbL' AND Id <> connection_id();"
+                    $r = Invoke-External -FilePath $mysql -Arguments ($base + @('--connect-timeout=15', '-N', '-B', '-e', $q)) -TimeoutSec 60
+                    Assert-ExternalOk $r 'mysql (соединения базы)'
+                    $ids = @($r.StdOut -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\d+$' })
+                    $killed = 0
+                    foreach ($id in $ids) {
+                        $kr = Invoke-External -FilePath $mysql -Arguments ($base + @('--connect-timeout=15', '-N', '-B', '-e', "KILL $id")) -TimeoutSec 30
+                        if ($kr.ExitCode -eq 0) { $killed++ }
+                    }
+                    if ($ids.Count -eq 0) { Write-Log "  [$db] активных соединений не было" OK }
+                    elseif ($killed -eq $ids.Count) { Write-Log "  [$db] пользователи отключены, закрыто соединений: $killed" OK }
+                    else { Write-Log "  [$db] закрыто соединений: $killed из $($ids.Count) (часть уже отключилась сама)" WARN }
+                } catch {
+                    Write-Log "  [$db] не удалось отключить пользователей (нужны права CONNECTION_ADMIN или SUPER): $($_.Exception.Message). Копирование продолжается." WARN
+                }
+            }
             Write-Log "  [$db] создание дампа..."
             try {
                 $a = $base + @('--single-transaction', '--quick', '--routines', '--triggers', '--hex-blob',
@@ -1508,6 +1531,22 @@ function Invoke-PostgreSqlJob($Job, [string]$RunDir, $JobResult) {
     $extra = @(Get-Opt $Job 'ExtraArgs' @())
     foreach ($db in $dbs) {
         $file = Join-Path $RunDir (Get-UniqueFileName $RunDir (Get-AsciiName $db) '.dump')
+        if (Get-Bool $Job 'KickUsers' $false) {
+            # Выгнать всех: разрываем подключения к этой базе. Нужен
+            # суперпользователь или выданная роль pg_signal_backend.
+            Write-Log "  [$db] отключение пользователей от базы..."
+            try {
+                $dbL = $db -replace "'", "''"
+                $q = "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$dbL' AND pid <> pg_backend_pid()) t;"
+                $r = Invoke-External -FilePath $psql -Arguments ($base + @('-d', $mdb, '-At', '-v', 'ON_ERROR_STOP=1', '-c', $q)) -Environment $pgEnv -TimeoutSec 60
+                Assert-ExternalOk $r 'psql (отключение пользователей)'
+                $n = 0; [void][int]::TryParse($r.StdOut.Trim(), [ref]$n)
+                if ($n -gt 0) { Write-Log "  [$db] пользователи отключены, закрыто подключений: $n" OK }
+                else { Write-Log "  [$db] активных подключений не было" OK }
+            } catch {
+                Write-Log "  [$db] не удалось отключить пользователей (нужен суперпользователь или роль pg_signal_backend): $($_.Exception.Message). Копирование продолжается." WARN
+            }
+        }
         Write-Log "  [$db] создание дампа..."
         try {
             $a = $base + @('-d', $db, '-Fc', '-b', '-f', $file) + $extra
@@ -1621,18 +1660,40 @@ function Invoke-MsSqlJob($Job, [string]$RunDir, $JobResult) {
         $srvFile = "$serverPath\$bakName"
         $shareFile = Join-Path $sharePath $bakName
         $localFile = Join-Path $RunDir $bakName
+        $dbQ = $db -replace '\]', ']]'
+        $kick = $false
+        if (Get-Bool $Job 'KickUsers' $false) {
+            # Выгнать всех: соединения разрываются, вход в базу закрыт до конца
+            # копирования. Нужно право изменять базу (например, роль db_owner);
+            # при его отсутствии - предупреждение и обычная копия.
+            $r = Invoke-External -FilePath $sqlcmd -Arguments ($base + @('-t', '120', '-Q', "SET NOCOUNT ON; ALTER DATABASE [$dbQ] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;")) -Environment $sqlEnv -TimeoutSec 180
+            if ($r.ExitCode -eq 0) {
+                $kick = $true
+                Write-Log "  [$db] все пользователи отключены, вход в базу закрыт до конца копирования" OK
+            } else {
+                Write-Log "  [$db] не удалось отключить пользователей (нужно право изменять базу, например роль db_owner): $((($r.StdErr + ' ' + $r.StdOut).Trim() -split "`r?`n" | Select-Object -First 2) -join ' '). Копирование продолжается." WARN
+            }
+        }
         Write-Log "  [$db] BACKUP DATABASE на сервере..."
         try {
             $opts = @('INIT', 'FORMAT', 'CHECKSUM', 'STATS = 25')
             if ($diffBase) { $opts += 'DIFFERENTIAL' }
             elseif (-not $isDiffMode -and (Get-Bool $Job 'CopyOnly' $true)) { $opts += 'COPY_ONLY' }
             if ($useCompression) { $opts += 'COMPRESSION' }
-            $dbQ = $db -replace '\]', ']]'
             $pathQ = $srvFile -replace "'", "''"
             $sql = "SET NOCOUNT ON; BACKUP DATABASE [$dbQ] TO DISK = N'$pathQ' WITH $($opts -join ', ');"
             $r = Invoke-External -FilePath $sqlcmd -Arguments ($base + @('-t', '0', '-Q', $sql)) -Environment $sqlEnv -TimeoutSec $timeout
             Assert-ExternalOk $r "BACKUP DATABASE [$db]"
             Write-Log "  [$db] бэкап создан на сервере за $($r.Seconds) с" OK
+            if ($kick) {
+                $r = Invoke-External -FilePath $sqlcmd -Arguments ($base + @('-t', '120', '-Q', "SET NOCOUNT ON; ALTER DATABASE [$dbQ] SET MULTI_USER;")) -Environment $sqlEnv -TimeoutSec 180
+                if ($r.ExitCode -eq 0) {
+                    $kick = $false
+                    Write-Log "  [$db] вход в базу открыт - пользователи могут подключаться" OK
+                } else {
+                    Write-Log "  [$db] НЕ СНЯТ закрытый режим входа! Выполните на сервере вручную: ALTER DATABASE [$dbQ] SET MULTI_USER. Ошибка: $((($r.StdErr + ' ' + $r.StdOut).Trim() -split "`r?`n" | Select-Object -First 2) -join ' ')" ERROR
+                }
+            }
 
             $r = Invoke-External -FilePath $sqlcmd -Arguments ($base + @('-t', '0', '-Q', "RESTORE VERIFYONLY FROM DISK = N'$pathQ' WITH CHECKSUM;")) -Environment $sqlEnv -TimeoutSec $timeout
             Assert-ExternalOk $r "RESTORE VERIFYONLY [$db]"
@@ -1661,6 +1722,16 @@ function Invoke-MsSqlJob($Job, [string]$RunDir, $JobResult) {
             Write-ErrorDetails $_ "  [$db] ошибка резервного копирования базы"
             $JobResult.DbFailed.Add($db)
             Remove-Item -LiteralPath $localFile -Force -ErrorAction SilentlyContinue
+        } finally {
+            if ($kick) {
+                $r = Invoke-External -FilePath $sqlcmd -Arguments ($base + @('-t', '120', '-Q', "SET NOCOUNT ON; ALTER DATABASE [$dbQ] SET MULTI_USER;")) -Environment $sqlEnv -TimeoutSec 180
+                if ($r.ExitCode -eq 0) {
+                    $kick = $false
+                    Write-Log "  [$db] вход в базу открыт - пользователи могут подключаться" OK
+                } else {
+                    Write-Log "  [$db] НЕ СНЯТ закрытый режим входа! Выполните на сервере вручную: ALTER DATABASE [$dbQ] SET MULTI_USER. Ошибка: $((($r.StdErr + ' ' + $r.StdOut).Trim() -split "`r?`n" | Select-Object -First 2) -join ' ')" ERROR
+                }
+            }
         }
     }
 }

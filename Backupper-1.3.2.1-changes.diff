@@ -283,7 +283,119 @@
      Write-Log "  Версия mysql: $mysqlClientVer" DEBUG
      $isMariaDbDump = $dumpVer -match '(?i)MariaDB'
      $isMariaDbClient = $mysqlClientVer -match '(?i)MariaDB'
-@@ -1750,15 +1837,21 @@
+@@ -1319,6 +1406,29 @@
+         $extra = @(Get-Opt $Job 'ExtraArgs' @())
+         foreach ($db in $dbs) {
+             $file = Join-Path $RunDir (Get-UniqueFileName $RunDir (Get-AsciiName $db) '.sql')
++            if (Get-Bool $Job 'KickUsers' $false) {
++                # Выгнать всех: завершаем соединения этой базы. Право на чужие
++                # сеансы - CONNECTION_ADMIN (MySQL 8+) или SUPER (5.x, MariaDB);
++                # при его отсутствии - предупреждение и обычная копия.
++                Write-Log "  [$db] отключение пользователей от базы..."
++                try {
++                    $dbL = $db -replace "'", "''"
++                    $q = "SELECT Id FROM information_schema.processlist WHERE Db = '$dbL' AND Id <> connection_id();"
++                    $r = Invoke-External -FilePath $mysql -Arguments ($base + @('--connect-timeout=15', '-N', '-B', '-e', $q)) -TimeoutSec 60
++                    Assert-ExternalOk $r 'mysql (соединения базы)'
++                    $ids = @($r.StdOut -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\d+$' })
++                    $killed = 0
++                    foreach ($id in $ids) {
++                        $kr = Invoke-External -FilePath $mysql -Arguments ($base + @('--connect-timeout=15', '-N', '-B', '-e', "KILL $id")) -TimeoutSec 30
++                        if ($kr.ExitCode -eq 0) { $killed++ }
++                    }
++                    if ($ids.Count -eq 0) { Write-Log "  [$db] активных соединений не было" OK }
++                    elseif ($killed -eq $ids.Count) { Write-Log "  [$db] пользователи отключены, закрыто соединений: $killed" OK }
++                    else { Write-Log "  [$db] закрыто соединений: $killed из $($ids.Count) (часть уже отключилась сама)" WARN }
++                } catch {
++                    Write-Log "  [$db] не удалось отключить пользователей (нужны права CONNECTION_ADMIN или SUPER): $($_.Exception.Message). Копирование продолжается." WARN
++                }
++            }
+             Write-Log "  [$db] создание дампа..."
+             try {
+                 $a = $base + @('--single-transaction', '--quick', '--routines', '--triggers', '--hex-blob',
+@@ -1421,6 +1531,22 @@
+     $extra = @(Get-Opt $Job 'ExtraArgs' @())
+     foreach ($db in $dbs) {
+         $file = Join-Path $RunDir (Get-UniqueFileName $RunDir (Get-AsciiName $db) '.dump')
++        if (Get-Bool $Job 'KickUsers' $false) {
++            # Выгнать всех: разрываем подключения к этой базе. Нужен
++            # суперпользователь или выданная роль pg_signal_backend.
++            Write-Log "  [$db] отключение пользователей от базы..."
++            try {
++                $dbL = $db -replace "'", "''"
++                $q = "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$dbL' AND pid <> pg_backend_pid()) t;"
++                $r = Invoke-External -FilePath $psql -Arguments ($base + @('-d', $mdb, '-At', '-v', 'ON_ERROR_STOP=1', '-c', $q)) -Environment $pgEnv -TimeoutSec 60
++                Assert-ExternalOk $r 'psql (отключение пользователей)'
++                $n = 0; [void][int]::TryParse($r.StdOut.Trim(), [ref]$n)
++                if ($n -gt 0) { Write-Log "  [$db] пользователи отключены, закрыто подключений: $n" OK }
++                else { Write-Log "  [$db] активных подключений не было" OK }
++            } catch {
++                Write-Log "  [$db] не удалось отключить пользователей (нужен суперпользователь или роль pg_signal_backend): $($_.Exception.Message). Копирование продолжается." WARN
++            }
++        }
+         Write-Log "  [$db] создание дампа..."
+         try {
+             $a = $base + @('-d', $db, '-Fc', '-b', '-f', $file) + $extra
+@@ -1534,18 +1660,40 @@
+         $srvFile = "$serverPath\$bakName"
+         $shareFile = Join-Path $sharePath $bakName
+         $localFile = Join-Path $RunDir $bakName
++        $dbQ = $db -replace '\]', ']]'
++        $kick = $false
++        if (Get-Bool $Job 'KickUsers' $false) {
++            # Выгнать всех: соединения разрываются, вход в базу закрыт до конца
++            # копирования. Нужно право изменять базу (например, роль db_owner);
++            # при его отсутствии - предупреждение и обычная копия.
++            $r = Invoke-External -FilePath $sqlcmd -Arguments ($base + @('-t', '120', '-Q', "SET NOCOUNT ON; ALTER DATABASE [$dbQ] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;")) -Environment $sqlEnv -TimeoutSec 180
++            if ($r.ExitCode -eq 0) {
++                $kick = $true
++                Write-Log "  [$db] все пользователи отключены, вход в базу закрыт до конца копирования" OK
++            } else {
++                Write-Log "  [$db] не удалось отключить пользователей (нужно право изменять базу, например роль db_owner): $((($r.StdErr + ' ' + $r.StdOut).Trim() -split "`r?`n" | Select-Object -First 2) -join ' '). Копирование продолжается." WARN
++            }
++        }
+         Write-Log "  [$db] BACKUP DATABASE на сервере..."
+         try {
+             $opts = @('INIT', 'FORMAT', 'CHECKSUM', 'STATS = 25')
+             if ($diffBase) { $opts += 'DIFFERENTIAL' }
+             elseif (-not $isDiffMode -and (Get-Bool $Job 'CopyOnly' $true)) { $opts += 'COPY_ONLY' }
+             if ($useCompression) { $opts += 'COMPRESSION' }
+-            $dbQ = $db -replace '\]', ']]'
+             $pathQ = $srvFile -replace "'", "''"
+             $sql = "SET NOCOUNT ON; BACKUP DATABASE [$dbQ] TO DISK = N'$pathQ' WITH $($opts -join ', ');"
+             $r = Invoke-External -FilePath $sqlcmd -Arguments ($base + @('-t', '0', '-Q', $sql)) -Environment $sqlEnv -TimeoutSec $timeout
+             Assert-ExternalOk $r "BACKUP DATABASE [$db]"
+             Write-Log "  [$db] бэкап создан на сервере за $($r.Seconds) с" OK
++            if ($kick) {
++                $r = Invoke-External -FilePath $sqlcmd -Arguments ($base + @('-t', '120', '-Q', "SET NOCOUNT ON; ALTER DATABASE [$dbQ] SET MULTI_USER;")) -Environment $sqlEnv -TimeoutSec 180
++                if ($r.ExitCode -eq 0) {
++                    $kick = $false
++                    Write-Log "  [$db] вход в базу открыт - пользователи могут подключаться" OK
++                } else {
++                    Write-Log "  [$db] НЕ СНЯТ закрытый режим входа! Выполните на сервере вручную: ALTER DATABASE [$dbQ] SET MULTI_USER. Ошибка: $((($r.StdErr + ' ' + $r.StdOut).Trim() -split "`r?`n" | Select-Object -First 2) -join ' ')" ERROR
++                }
++            }
+ 
+             $r = Invoke-External -FilePath $sqlcmd -Arguments ($base + @('-t', '0', '-Q', "RESTORE VERIFYONLY FROM DISK = N'$pathQ' WITH CHECKSUM;")) -Environment $sqlEnv -TimeoutSec $timeout
+             Assert-ExternalOk $r "RESTORE VERIFYONLY [$db]"
+@@ -1574,6 +1722,16 @@
+             Write-ErrorDetails $_ "  [$db] ошибка резервного копирования базы"
+             $JobResult.DbFailed.Add($db)
+             Remove-Item -LiteralPath $localFile -Force -ErrorAction SilentlyContinue
++        } finally {
++            if ($kick) {
++                $r = Invoke-External -FilePath $sqlcmd -Arguments ($base + @('-t', '120', '-Q', "SET NOCOUNT ON; ALTER DATABASE [$dbQ] SET MULTI_USER;")) -Environment $sqlEnv -TimeoutSec 180
++                if ($r.ExitCode -eq 0) {
++                    $kick = $false
++                    Write-Log "  [$db] вход в базу открыт - пользователи могут подключаться" OK
++                } else {
++                    Write-Log "  [$db] НЕ СНЯТ закрытый режим входа! Выполните на сервере вручную: ALTER DATABASE [$dbQ] SET MULTI_USER. Ошибка: $((($r.StdErr + ' ' + $r.StdOut).Trim() -split "`r?`n" | Select-Object -First 2) -join ' ')" ERROR
++                }
++            }
+         }
+     }
+ }
+@@ -1750,15 +1908,21 @@
      } finally { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }
  }
  
@@ -308,7 +420,7 @@
          Write-Log "  Файловая база найдена: $path (режим: копия файла 1Cv8.1CD, платформа 1С не нужна)" OK
          Invoke-OneCFileCopy $Job $path $RunDir $JobResult
          return
-@@ -1774,9 +1867,7 @@
+@@ -1774,9 +1938,7 @@
          $label = "$srv\$($Job.Ref)"
      } else {
          $path = ([string]$Job.BasePath).TrimEnd('\')
@@ -319,7 +431,7 @@
          Write-Log "  Файловая база найдена: $path" OK
          $label = $path
      }
-@@ -1808,6 +1899,7 @@
+@@ -1808,6 +1970,7 @@
  # ---------------------------------------------------------------------------
  # Архивирование и контрольные суммы
  # ---------------------------------------------------------------------------
@@ -327,7 +439,7 @@
  function New-BackupArchive([string]$SourceDir, [string]$ArchiveBase, [string]$Password) {
      $srcFiles = @(Get-ChildItem -LiteralPath $SourceDir -Recurse -File -Force)
      $srcSize = ($srcFiles | Measure-Object -Property Length -Sum).Sum
-@@ -1955,6 +2047,7 @@
+@@ -1955,6 +2118,7 @@
  # ---------------------------------------------------------------------------
  # Выполнение одного задания
  # ---------------------------------------------------------------------------
@@ -335,7 +447,7 @@
  function Invoke-BackupJob($Job, [int]$Index = 1, [int]$Total = 1) {
      $Script:UsedNames = @{}
      $name = [string]$Job.Name
-@@ -2259,6 +2352,7 @@
+@@ -2259,6 +2423,7 @@
  # ---------------------------------------------------------------------------
  # Состояние: когда каждое задание последний раз прошло успешно
  # ---------------------------------------------------------------------------
@@ -343,7 +455,7 @@
  function Get-StatePath([string]$LogDir) { return (Join-Path $LogDir '_state.json') }
  
  function Read-State([string]$LogDir) {
-@@ -2463,6 +2557,7 @@
+@@ -2463,6 +2628,7 @@
  # ---------------------------------------------------------------------------
  # Восстановление из резервной копии
  # ---------------------------------------------------------------------------
@@ -351,7 +463,7 @@
  function Get-ArchiveHashCheck([string]$Archive) {
      if (Test-Path -LiteralPath $Archive -PathType Container) {
          $hf = Join-Path $Archive '_checksums.sha256'
-@@ -2664,10 +2759,7 @@
+@@ -2664,10 +2830,7 @@
  
  function Restore-MySql($Job, [string]$Dir, $Items, $Res) {
      $mysql = Get-RequiredTool 'mysql' 'Установите клиент MySQL/MariaDB (mysql.exe).'
@@ -363,7 +475,7 @@
      $port = [int](Get-Opt $Job 'Port' 3306)
      $hostName = [string]$Job.Host
      $timeout = [int](Get-Opt $Job 'TimeoutSec' 14400)
-@@ -3307,6 +3399,10 @@
+@@ -3307,6 +3470,10 @@
  # ---------------------------------------------------------------------------
  $Script:EncMagic = 'DBBKENC1'
  
@@ -374,7 +486,7 @@
  function Get-EncKeys([string]$Password, [byte[]]$Salt) {
      $kdf = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($Password, $Salt, 200000)
      try { $k = $kdf.GetBytes(64) } finally { $kdf.Dispose() }
-@@ -3412,6 +3508,10 @@
+@@ -3412,6 +3579,10 @@
  $Script:CloudReady = $false
  $Script:CloudFailed = $false
  
@@ -385,7 +497,7 @@
  function Get-CloudTitle([string]$Kind) {
      switch ($Kind) {
          'yandex' { 'Яндекс Диск' } 'webdav' { 'WebDAV' } 's3' { 'S3' } 'sftp' { 'SFTP' } 'rclone' { 'rclone' } default { $Kind }
-@@ -3943,6 +4043,10 @@
+@@ -3943,6 +4114,10 @@
      return $del.ToArray()
  }
  
@@ -396,7 +508,7 @@
  function Get-ChainsPath([string]$Safe) { return (Join-Path (Join-Path $Script:BackupRoot $Safe) '_chains.json') }
  
  function Read-Chains([string]$Safe) {
-@@ -4055,6 +4159,7 @@
+@@ -4055,6 +4230,7 @@
  # ---------------------------------------------------------------------------
  # История запусков (для недельной сводки)
  # ---------------------------------------------------------------------------
@@ -404,7 +516,7 @@
  function Get-HistoryPath([string]$LogDir) { return (Join-Path $LogDir '_history.json') }
  
  function Read-History([string]$LogDir) {
-@@ -4159,11 +4264,42 @@
+@@ -4159,11 +4335,42 @@
  # ---------------------------------------------------------------------------
  # Плановая проверка: последняя копия каждого задания восстанавливается во временную базу
  # ---------------------------------------------------------------------------
@@ -448,7 +560,7 @@
      foreach ($j in @($Script:Cfg.Jobs)) {
          $n = [string]$j.Name
          if ($wanted.Count -gt 0 -and $wanted -notcontains $n) { continue }
-@@ -4203,6 +4339,7 @@
+@@ -4203,6 +4410,7 @@
  # ---------------------------------------------------------------------------
  # 1С: копия файла базы 1Cv8.1CD и отключение пользователей серверной базы
  # ---------------------------------------------------------------------------
@@ -456,7 +568,7 @@
  function Test-IsAdmin {
      try { return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { return $false }
  }
-@@ -4418,8 +4555,16 @@
+@@ -4418,8 +4626,16 @@
      Write-Log "Универсальное резервное копирование БД v$($Script:Version)$modeText"
      Write-Log ('#' * 78)
  
@@ -473,7 +585,7 @@
      # Защита от одновременного запуска
      foreach ($mn in @('Global\UniversalDbBackupScript', 'Local\UniversalDbBackupScript')) {
          try { $mutex = New-Object System.Threading.Mutex($false, $mn); break } catch { $mutex = $null }
-@@ -4521,11 +4666,13 @@
+@@ -4521,11 +4737,13 @@
          Write-ErrorDetails $_ 'Облако недоступно - копии будут без выгрузки в облако'
      }
  
@@ -489,7 +601,7 @@
      if ($wanted.Count -gt 0 -and -not $FtpOnly) {
          foreach ($w in $wanted) {
              if (-not ($jobsToRun | Where-Object { [string]$_.Name -eq $w })) { throw "Задание '$w' не найдено в конфиге" }
-@@ -4571,6 +4718,7 @@
+@@ -4571,6 +4789,7 @@
      Write-ErrorDetails $_ 'КРИТИЧЕСКАЯ ОШИБКА - выполнение остановлено'
  } finally {
      # ---- Итоги ----
@@ -497,7 +609,7 @@
      $dur = (Get-Date) - $Script:StartTime
      Write-Log ('#' * 78)
      Write-Log 'ИТОГИ'
-@@ -4656,10 +4804,14 @@
+@@ -4656,10 +4875,14 @@
      }
      try { Send-RunReport } catch { Write-Log "Не удалось отправить уведомление: $($_.Exception.Message)" WARN }
      if ($Script:CopyDrive) { Remove-PSDrive -Name $Script:CopyDrive -Scope Script -Force -ErrorAction SilentlyContinue }
@@ -529,7 +641,42 @@
  $ErrorActionPreference = 'Stop'
  
  # Любая ошибка при запуске показывается в окне и сохраняется в файл - чтобы программа не «пропадала молча»
-@@ -529,6 +537,26 @@
+@@ -137,6 +145,8 @@
+ 3. Создайте пользователя для бэкапа (в консоли MySQL):
+    CREATE USER 'backup'@'%' IDENTIFIED BY 'пароль';
+    GRANT SELECT, SHOW VIEW, TRIGGER, LOCK TABLES, EVENT, PROCESS ON *.* TO 'backup'@'%';
++   Чтобы программа могла отключать пользователей перед копией (галка в настройках задания), добавьте:
++   GRANT CONNECTION_ADMIN ON *.* TO 'backup'@'%'; (MySQL 8+) или GRANT SUPER ON *.* (MySQL 5.x, MariaDB).
+ На этом компьютере нужны mysql.exe и mysqldump.exe (раздел «Папка и хранение копий» покажет, найдены ли они).
+ "@
+     'PostgreSQL' = @"
+@@ -145,6 +155,8 @@
+ 2. В pg_hba.conf добавьте строку:  host all backup 192.168.1.0/24 scram-sha-256
+ 3. Перезапустите службу и откройте в брандмауэре порт 5432.
+ 4. Пользователю нужны права на чтение всех таблиц (в PostgreSQL 14+ роль pg_read_all_data).
++   Чтобы программа могла отключать пользователей перед копией (галка в настройках задания),
++   нужны права суперпользователя или выданная роль pg_signal_backend.
+ На этом компьютере нужен клиент PostgreSQL той же или более новой версии, что и сервер.
+ "@
+     'MSSQL' = @"
+@@ -153,6 +165,8 @@
+ 2. Откройте к этой папке общий доступ (\\SRV-SQL\SQLBackup) для пользователя, под которым работает эта программа.
+ 3. Для подключения по сети включите TCP/IP в SQL Server Configuration Manager и службу SQL Server Browser.
+ 4. Пользователю SQL нужна роль db_backupoperator в каждой базе (или sysadmin).
++   Чтобы программа могла отключать пользователей перед копией (галка в настройках задания),
++   в этих базах нужна роль db_owner (право изменять базу).
+ На этом компьютере нужен sqlcmd (Microsoft Command Line Utilities for SQL Server).
+ "@
+     'File' = @"
+@@ -169,6 +183,7 @@
+ 2. Укажите пользователя 1С с правами администратора (если в базе есть пользователи).
+ 3. Для выгрузки нужен монопольный доступ: в момент бэкапа в базе никто не должен работать.
+    Если сеансы установлены с блокировкой, укажите код разрешения (/UC).
++   Для серверной базы проще включить галку «Перед копией отключить пользователей от базы» (нужен RAS).
+ 4. Для файловой базы этот компьютер должен видеть её папку по сети (\\ИМЯ-ПК\Папка).
+ "@
+ }
+@@ -529,6 +544,26 @@
  # строки и мягкое наведение. Штатные галочки, выбор, прокрутка и двойной
  # щелчок сохраняются: строки рисует сама Windows, мы задаём только их фон.
  # ---------------------------------------------------------------------------
@@ -556,7 +703,7 @@
  function Fit-ListViewLastColumn($lv) {
      if ($null -eq $lv) { return }
      try {
-@@ -539,6 +567,7 @@
+@@ -539,6 +574,7 @@
          $min = 100
          if ($n -eq 1) { $min = 140 }
          $w = $lv.ClientSize.Width - $sum - 4
@@ -564,7 +711,7 @@
          if ($w -lt $min) { $w = $min }
          if ($lv.Columns[$n - 1].Width -ne $w) { $lv.Columns[$n - 1].Width = $w }
      } catch { }
-@@ -552,9 +581,11 @@
+@@ -552,9 +588,11 @@
      # статуса были одинаковыми во всех столбцах, включая первый столбец
      # с галочкой, и текст не оказался системным чёрным на тёмном фоне.
      try {
@@ -578,7 +725,7 @@
          }
      } catch { }
  }
-@@ -562,13 +593,19 @@
+@@ -562,13 +600,19 @@
  function Set-ListViewBanding($lv) {
      if ($null -eq $lv) { return }
      try {
@@ -600,7 +747,7 @@
      } catch { }
  }
  
-@@ -608,10 +645,7 @@
+@@ -608,10 +652,7 @@
              $tr = New-Object System.Drawing.Rectangle(($r.Left + 10), $r.Top, [Math]::Max(1, ($r.Width - 20)), $r.Height)
              $fmt = New-Object System.Drawing.StringFormat
              try {
@@ -612,7 +759,7 @@
                  $g.DrawString([string]$e.Header.Text, $headerFont, $headerTextBrush, $tr, $fmt)
              } finally { $fmt.Dispose() }
          }.GetNewClosure())
-@@ -769,10 +803,7 @@
+@@ -769,10 +810,7 @@
                          $brush = $bg
                          if (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -ne 0) { $brush = $selBg }
                          $e.Graphics.FillRectangle($brush, $r)
@@ -624,7 +771,7 @@
                          $tr = New-Object System.Drawing.RectangleF(($r.X + 4), $r.Y, [Math]::Max(1, ($r.Width - 8)), $r.Height)
                          $e.Graphics.DrawString([string]$s.GetItemText($s.Items[$e.Index]), $s.Font, $fg, $tr, $fmt)
                      } finally {
-@@ -1138,8 +1169,12 @@
+@@ -1138,8 +1176,12 @@
      $logDir = Get-LogDir
      if ($RootOverride) { $logDir = Join-Path $RootOverride 'Логи' }
      $stamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
@@ -638,7 +785,7 @@
          $stamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
      }
      $exe = (Get-Process -Id $PID).Path
-@@ -1180,6 +1215,47 @@
+@@ -1180,6 +1222,47 @@
      return , @($parts[0..($parts.Count - 2)])
  }
  
@@ -686,7 +833,7 @@
  # Инкрементальное чтение лога для активного окна. Раньше каждые 300 мс
  # перечитывался весь файл с начала: на длинном бэкапе это создавало лишнюю
  # нагрузку на диск и интерфейс. Теперь читаются только добавленные байты.
-@@ -1246,11 +1322,15 @@
+@@ -1246,11 +1329,15 @@
  
      $f = New-Ctl Form @{ Text = $Title; Size = (Sz 980 680); MinimumSize = (Sz 760 480); StartPosition = 'CenterParent'; Font = $Script:FontMain; ShowInTaskbar = ($null -eq $Owner) }
  
@@ -706,7 +853,7 @@
  
      # Итог (скрыт до окончания)
      $banner = New-Ctl Panel @{ Dock = 'Top'; Height = 62; Visible = $false; Padding = (Pad 16 8 16 8) }
-@@ -1282,7 +1362,7 @@
+@@ -1282,7 +1369,7 @@
  
      $f.Controls.Add($rtbHolder); $f.Controls.Add($banner); $f.Controls.Add($top); $f.Controls.Add($bottom)
  
@@ -715,7 +862,7 @@
      if ($Run) { $st.LogPath = $Run.Log }
  
      $renderItem = {
-@@ -1326,6 +1406,7 @@
+@@ -1326,6 +1413,7 @@
          $t = $Matches[1]; $lvl = $Matches[2]; $msg = $Matches[3]
          if ($msg -match '^[=#]{10,}$') { return }
          $isHead = $false
@@ -723,7 +870,7 @@
          if ($msg -match '^ЗАДАНИЕ \[(\d+)/(\d+)\]: (.+?)  \(') {
              $isHead = $true
              $i = [int]$Matches[1]; $n = [int]$Matches[2]; $jn = $Matches[3]
-@@ -1334,22 +1415,50 @@
+@@ -1334,22 +1422,50 @@
              $progress.Value = [Math]::Min($progress.Maximum, ($i - 1) * 10 + 1)
              $verb = 'Копирование'
              if ($IsTest) { $verb = 'Проверка' }
@@ -780,7 +927,7 @@
          if ($msg -match 'Код выхода: (\d)') { $st.Exit = [int]$Matches[1] }
          $it = @{ T = $t; L = $lvl; M = $msg; Head = $isHead }
          $st.Items.Add($it)
-@@ -1400,9 +1509,23 @@
+@@ -1400,9 +1516,23 @@
          if ($code -ge 2 -and -not $chkErr.Checked -and $st.Items.Count -gt 40) {
              $lblStage.Text = 'Завершено - включите «Показать только ошибки», чтобы быстро найти проблемы'
          }
@@ -804,7 +951,7 @@
          $path = $st.LogPath
          if ($Run -and -not (Test-Path -LiteralPath $path) -and (Test-Path -LiteralPath $Run.AltLog)) {
              $st.LogPath = $Run.AltLog; $path = $Run.AltLog
-@@ -1411,8 +1534,11 @@
+@@ -1411,8 +1541,11 @@
          $delta = Read-LogDelta -Path $path -Offset $st.Offset -Decoder $st.Decoder -Pending $st.Pending
          $st.Offset = [long]$delta.Offset; $st.Pending = [string]$delta.Pending
          if ($delta.Decoder) { $st.Decoder = $delta.Decoder }
@@ -818,7 +965,7 @@
              $rtb.SelectionStart = $rtb.TextLength
              $rtb.ScrollToCaret()
          }
-@@ -1455,6 +1581,7 @@
+@@ -1455,6 +1588,7 @@
      $btnFolder.Add_Click({
              $root = $(if ($RootOverride) { $RootOverride } else { Get-BackupRoot })
              if (-not (Test-Path -LiteralPath $root)) { $null = New-Item -ItemType Directory -Path $root -Force }
@@ -826,7 +973,7 @@
              Start-Process explorer.exe -ArgumentList ('"' + $root + '"')
          })
      $btnLog.Add_Click({
-@@ -1479,8 +1606,14 @@
+@@ -1479,8 +1613,14 @@
  
      if ($Run) {
          $btnStop.Visible = $true
@@ -841,7 +988,7 @@
          # Просмотр готового лога
          $btnStop.Visible = $false
          $lines = Read-LogLines $ViewFile
-@@ -1608,9 +1741,9 @@
+@@ -1608,9 +1748,9 @@
      $cbType = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; Width = 380 }
      foreach ($k in $Script:TypeInfo.Keys) { [void]$cbType.Items.Add($Script:TypeInfo[$k].Title) }
      $rows = @{}
@@ -853,7 +1000,7 @@
      $chkEnabled = New-Check 'Задание включено (участвует в бэкапе)' (Get-BoolOr $j.Enabled $true)
      $rows.Enabled = Add-Row $grid '' $chkEnabled
  
-@@ -1621,7 +1754,7 @@
+@@ -1621,7 +1761,7 @@
      $numPort = New-Number 0 65535 0 100
      $rows.Port = Add-Row $grid 'Порт' $numPort ' '
      $chkWin = New-Check 'Входить под текущей учётной записью Windows' (Get-BoolOr $j.UseWindowsAuth $false)
@@ -862,7 +1009,7 @@
      $chkDbSsl = New-Check 'Требовать шифрование TLS' (Get-BoolOr $j.UseSsl $false)
      $rows.DbSsl = Add-Row $grid 'Защита соединения' $chkDbSsl 'MySQL: ssl-mode=REQUIRED; PostgreSQL: PGSSLMODE=require. Требует шифрование канала, но не проверяет имя и сертификат сервера. Включайте, если сервер настроен для TLS.'
      $chkTrustCert = New-Check 'Доверять сертификату сервера без проверки' (Get-BoolOr $j.TrustServerCertificate $false)
-@@ -1672,7 +1805,7 @@
+@@ -1672,7 +1812,7 @@
      # 1С: выгрузка .dt
      $rbIbFile = New-Ctl RadioButton @{ Text = 'Файловая (папка с файлом 1Cv8.1CD)'; AutoSize = $true }
      $rbIbSrv = New-Ctl RadioButton @{ Text = 'Серверная (на сервере 1С:Предприятия)'; AutoSize = $true; Margin = (Pad 14 3 3 3) }
@@ -871,7 +1018,51 @@
      $tbIbPath = New-TextBox 380 ([string]$j.BasePath)
      $btnIbBrowse = New-Button 'Обзор...'
      $rows.IbPath = Add-Row $grid 'Папка базы 1С' (New-Line @($tbIbPath, $btnIbBrowse)) 'Папка, где лежит 1Cv8.1CD, например \\PC-BUH\1CBases\Buh.'
-@@ -2158,8 +2291,27 @@
+@@ -1691,7 +1831,9 @@
+     if ("$($j.OneCMode)" -eq 'copy') { $rbModeCopy.Checked = $true } else { $rbModeDt.Checked = $true }
+     $chkKick = New-Check 'Перед копией отключить пользователей от базы' (Get-BoolOr $j.KickUsers $false)
+     $numKickWait = New-Number 0 60 (Get-IntOr $j.KickWaitMin 5) 60
+-    $rows.Kick = Add-Row $grid 'Пользователи в базе' (New-Line @($chkKick, (New-Ctl Label @{ Text = 'предупредить за'; AutoSize = $true; Margin = (Pad 10 6 3 3) }), $numKickWait, (New-Ctl Label @{ Text = 'мин'; AutoSize = $true; Margin = (Pad 3 6 3 3) }))) 'Пользователи получат сообщение «Резервное копирование базы...», вход в базу блокируется, через указанное время оставшиеся сеансы завершаются. После копии блокировка снимается автоматически. Нужна служба администрирования 1С (RAS) на сервере.'
++    $lblKickWarn = New-Ctl Label @{ Text = 'предупредить за'; AutoSize = $true; Margin = (Pad 10 6 3 3) }
++    $lblKickMin = New-Ctl Label @{ Text = 'мин'; AutoSize = $true; Margin = (Pad 3 6 3 3) }
++    $rows.Kick = Add-Row $grid 'Пользователи в базе' (New-Line @($chkKick, $lblKickWarn, $numKickWait, $lblKickMin)) 'Пользователи получат сообщение «Резервное копирование базы...», вход в базу блокируется, через указанное время оставшиеся сеансы завершаются. После копии блокировка снимается автоматически. Нужна служба администрирования 1С (RAS) на сервере.'
+     $tbRas = New-TextBox 260 ([string]$j.RasServer)
+     $rows.Ras = Add-Row $grid 'Служба RAS' $tbRas 'Пусто - сервер 1С, порт 1545. Запуск RAS на сервере: ras.exe cluster --service (см. README).'
+     $tbClUserJ = New-TextBox 200 ([string]$j.ClusterUser)
+@@ -1726,7 +1868,7 @@
+         User = @('MySQL', 'PostgreSQL', 'MSSQL'); Pass = @('MySQL', 'PostgreSQL', 'MSSQL'); Dbs = @('MySQL', 'PostgreSQL', 'MSSQL'); Exclude = @('MySQL', 'PostgreSQL', 'MSSQL')
+         Srv = @('MSSQL'); Share = @('MSSQL'); Source = @('File'); Masks = @('File'); Sub = @('File'); ShareUser = @('File'); SharePass = @('File')
+         IbKind = @('OneC'); IbPath = @('OneC'); IbSrv = @('OneC'); IbRef = @('OneC'); IbUc = @('OneC')
+-        IbMode = @('OneC'); Kick = @('OneC'); Ras = @('OneC'); ClAdm = @('OneC'); Diff = @('File', 'MSSQL')
++        IbMode = @('OneC'); Kick = @('OneC', 'MySQL', 'PostgreSQL', 'MSSQL'); Ras = @('OneC'); ClAdm = @('OneC'); Diff = @('File', 'MSSQL')
+     }
+     $visible.User += 'OneC'; $visible.Pass += 'OneC'
+     $typeKeys = @($Script:TypeInfo.Keys)
+@@ -1746,11 +1888,15 @@
+             Set-RowVisible $rows.Ras ($rbIbSrv.Checked -and $chkKick.Checked)
+             Set-RowVisible $rows.ClAdm ($rbIbSrv.Checked -and $chkKick.Checked)
+             $numKickWait.Enabled = $chkKick.Checked
++            $lblKickWarn.Visible = $true; $lblKickMin.Visible = $true; $numKickWait.Visible = $true
++            $rows.Kick.Hint.Text = 'Пользователи получат сообщение «Резервное копирование базы...», вход в базу блокируется, через указанное время оставшиеся сеансы завершаются. После копии блокировка снимается автоматически. Нужна служба администрирования 1С (RAS) на сервере.'
+             $rows.User.Label.Text = 'Пользователь 1С'
+             $rows.User.Hint.Text = 'Пользователь информационной базы с правами администратора. Пусто - если в базе нет пользователей.'
+         } else {
+             $rows.User.Label.Text = 'Пользователь базы'
+             $rows.User.Hint.Text = 'Пользователь СУБД с правами на чтение (см. подсказку внизу окна).'
++            $lblKickWarn.Visible = $false; $lblKickMin.Visible = $false; $numKickWait.Visible = $false
++            $rows.Kick.Hint.Text = 'Программа завершит все соединения с выбранными базами перед началом копии и откроет вход сразу после создания бэкапа. Нужны права: MySQL - CONNECTION_ADMIN (8+) или SUPER; PostgreSQL - суперпользователь или роль pg_signal_backend; SQL Server - право изменять базу (db_owner). Если прав не хватит, в журнале будет предупреждение и копирование продолжится без отключения пользователей.'
+         }
+         $grid.ResumeLayout()
+         $helpLbl.Text = $Script:TypeHelp[$t]
+@@ -1881,6 +2027,7 @@
+             if ($o.Contains('Exclude')) { $o.Remove('Exclude') }
+             if ($rbAll.Checked) { $o['Databases'] = @('*'); $o['Exclude'] = @(Split-List $tbExclude.Text) }
+             else { $o['Databases'] = @(Split-List $tbDbs.Text); $o['Exclude'] = @() }
++            if ($chkKick.Checked) { $o['KickUsers'] = $true }
+         }
+         if ($t -in @('MySQL', 'PostgreSQL')) { $o['UseSsl'] = $chkDbSsl.Checked }
+         if ($t -eq 'MSSQL') {
+@@ -2158,8 +2305,27 @@
      return , $res
  }
  
@@ -901,7 +1092,7 @@
      # Поле диапазона и кнопка находятся в первой строке, пояснение — отдельно.
      # Длинный текст больше не выталкивает кнопку за край на узких окнах.
      $top = New-Ctl TableLayoutPanel @{ Dock = 'Top'; Height = 84; ColumnCount = 1; RowCount = 2; Padding = (Pad 8 6 8 4) }
-@@ -2169,32 +2321,77 @@
+@@ -2169,32 +2335,77 @@
      $topRow = New-Ctl FlowLayoutPanel @{ Dock = 'Fill'; WrapContents = $true; FlowDirection = 'LeftToRight'; Margin = (Pad 0 0 0 0) }
      $tbRange = New-TextBox 260 (Get-LocalRange)
      $btnGo = New-Button 'Искать' 0 'accent'
@@ -987,7 +1178,7 @@
          $batch = 200; $done = 0; $found = 0
          for ($s = 0; $s -lt $targets.Count -and -not $state.Cancel; $s += $batch) {
              $pend = @()
-@@ -2213,58 +2410,68 @@
+@@ -2213,58 +2424,68 @@
              foreach ($p in $pend) {
                  $ok = $false
                  try { $ok = ($p[3] -and $p[3].IsCompleted -and -not $p[3].IsFaulted -and $p[2].Connected) } catch { }
@@ -1092,7 +1283,7 @@
          $f.Show(); [System.Windows.Forms.Application]::DoEvents()
          $tbRange.Text = '127.0.0.1-3'
          & $runScan
-@@ -2273,18 +2480,29 @@
+@@ -2273,18 +2494,29 @@
          return
      }
      [void]$f.ShowDialog($main)
@@ -1124,7 +1315,7 @@
          $code = -1; $errs = ''; $warns = ''
          for ($i = $lines.Count - 1; $i -ge 0 -and $i -ge $lines.Count - 60; $i--) {
              if ($lines[$i] -match 'Ошибок: (\d+), предупреждений: (\d+)\. Код выхода: (\d)') { $errs = $Matches[1]; $warns = $Matches[2]; $code = [int]$Matches[3]; break }
-@@ -2297,7 +2515,9 @@
+@@ -2297,7 +2529,9 @@
          $txt = switch ($code) { 0 { 'Успешно' } 1 { 'Успешно, есть предупреждения' } 2 { 'Есть ошибки' } 3 { 'Критическая ошибка' } default { 'Не завершён' } }
          [pscustomobject]@{ When = $when; Kind = $kind; Code = $code; Text = $txt; Errors = $errs; Warnings = $warns; Path = $fi.FullName }
      }
@@ -1135,7 +1326,7 @@
  }
  
  function Get-CodeColor([int]$code) {
-@@ -2692,6 +2912,10 @@
+@@ -2692,6 +2926,10 @@
  $fitOvCols = {
      try {
          $w = [int]$lvOv.ClientSize.Width - 6
@@ -1146,7 +1337,7 @@
          if ($w -lt 360) { Fit-ListViewLastColumn $lvOv; return }
          # Первые колонки имеют понятные минимумы, длинные значения получают
          # больше места. Последняя колонка забирает остаток, без горизонтального
-@@ -2703,7 +2927,7 @@
+@@ -2703,7 +2941,7 @@
          $what = [int][Math]::Max(130, [Math]::Round($w * 0.20))
          $status = [int][Math]::Max(110, $w - $reserve - $name - $type - $machine - $what)
          $widths = @($reserve, $name, $type, $machine, $what, $status)
@@ -1155,7 +1346,7 @@
      } catch { try { Fit-ListViewLastColumn $lvOv } catch { } }
  }
  $lvOv.Add_Resize({ & $fitOvCols })
-@@ -2823,18 +3047,6 @@
+@@ -2823,18 +3061,6 @@
      return @($out)
  }
  
@@ -1174,7 +1365,7 @@
  function Set-FoundStatus([string]$Text, $Color = $null) {
      if ($null -eq $Color) { $Color = $Script:C.Gray }
      try { $lblFoundStatus.Text = $Text; $lblFoundStatus.ForeColor = $Color } catch { }
-@@ -2910,7 +3122,7 @@
+@@ -2910,7 +3136,7 @@
          # при сбое оформления карточек найденные базы оставались невидимыми.
          $mainError = ''
          try { Update-MainList } catch { $mainError = $_.Exception.Message }
@@ -1183,7 +1374,7 @@
  
          if ($mainError) {
              Set-FoundStatus "Найдено баз: $n, но главный список не удалось обновить: $mainError" $Script:C.Red
-@@ -2947,10 +3159,13 @@
+@@ -2947,10 +3173,13 @@
      }
  }
  
@@ -1199,7 +1390,7 @@
          if ([string]$j.Type -ne $t) { continue }
          if ($t -eq 'OneC') {
              if ([string]$j.BaseKind -eq 'Server') {
-@@ -3138,6 +3353,16 @@
+@@ -3138,6 +3367,16 @@
  function Get-MainDbRows {
      $rows = New-Object System.Collections.Generic.List[object]
      $used = New-Object System.Collections.Generic.List[object]
@@ -1216,7 +1407,7 @@
      # Каждая найденная запись строится изолированно. Раньше одна повреждённая
      # или неполная запись могла вызвать исключение и оборвать создание ВСЕГО
      # списка: обнаружение завершалось, а таблица оставалась пустой. Теперь
-@@ -3145,7 +3370,10 @@
+@@ -3145,7 +3384,10 @@
      foreach ($f in @($Script:FoundItems)) {
          if ($null -eq $f) { continue }
          try {
@@ -1228,7 +1419,7 @@
              if ($j) { [void]$used.Add($j) }
              $status = [string]$f.Status
              if (-not $status) { $status = 'Найдена' }
-@@ -3360,8 +3588,19 @@
+@@ -3360,8 +3602,19 @@
  }
  
  function Update-Overview {
@@ -1249,7 +1440,7 @@
      $cardFolder.Value.Text = $root
      $cardFolder.Value.ForeColor = $Script:C.Text
      try { $Script:Tip.SetToolTip($cardFolder.Value, $root) } catch { }
-@@ -3382,7 +3621,7 @@
+@@ -3382,7 +3635,7 @@
              $cardNext.Value.ForeColor = $Script:C.Amber
          }
      }
@@ -1258,7 +1449,7 @@
  }
  
  # Контекстное меню связывает основные действия с конкретной выбранной базой.
-@@ -3548,13 +3787,16 @@
+@@ -3548,13 +3801,16 @@
  $chkFtp.Font = $Script:FontBold
  $rFtpOn = Add-Row $ftpGrid 'Выгрузка на FTP' $chkFtp 'Копии всегда сохраняются на этом компьютере. FTP - вторая копия на случай поломки диска, вируса-шифровальщика и т.п.' -Bold
  $tbFtpHost = New-TextBox 380
@@ -1278,7 +1469,7 @@
  $tbFtpDir = New-TextBox 380
  $rFtpDir = Add-Row $ftpGrid 'Папка на сервере' $tbFtpDir 'Например /backups/office. Будет создана автоматически.'
  $chkSsl = New-Check 'Шифровать соединение (FTPS) - если сервер поддерживает'
-@@ -3562,7 +3804,7 @@
+@@ -3562,7 +3818,7 @@
  $chkIgnoreCert = New-Check 'Не проверять сертификат сервера (только для своей локальной сети)'
  $optPanel = New-Ctl FlowLayoutPanel @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false }
  $optPanel.Controls.AddRange(@($chkSsl, $chkPassive, $chkIgnoreCert))
@@ -1287,7 +1478,7 @@
  $numFtpRet = New-Number 0 3650 30
  $rFtpRet = Add-Row $ftpGrid 'Хранить копии на FTP, дней' $numFtpRet '0 - никогда не удалять. Последние копии (см. раздел «Папка и хранение копий») не удаляются никогда.'
  $numFtpSpeed = New-Number 0 1000000 0 110
-@@ -3571,7 +3813,7 @@
+@@ -3571,7 +3827,7 @@
  $chkTranslit = New-Check 'Писать русские имена файлов латиницей (рекомендуется)'
  $opt2 = New-Ctl FlowLayoutPanel @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false }
  $opt2.Controls.AddRange(@($chkFtpLogs, $chkTranslit))
@@ -1296,7 +1487,7 @@
  $btnFtpTest = New-Button 'Проверить подключение к FTP' 0 'accent'
  $rFtpTest = Add-Row $ftpGrid '' $btnFtpTest 'Проверка входа, создания папки, записи и удаления тестового файла.'
  $ftpScroll.Controls.Add($ftpGrid)
-@@ -3592,7 +3834,7 @@
+@@ -3592,7 +3848,7 @@
      $tbFtpUser.Text = [string]$x.User
      $tbFtpPass.Text = ''
      if ($x.Password) { $rFtpPass.Hint.Text = 'Пароль сохранён (зашифрован). Оставьте поле пустым, чтобы не менять.' }
@@ -1305,7 +1496,7 @@
      $tbFtpDir.Text = [string]$x.RemoteDir
      $chkSsl.Checked = Get-BoolOr $x.UseSsl $false
      $chkPassive.Checked = Get-BoolOr $x.Passive $true
-@@ -3610,6 +3852,18 @@
+@@ -3610,6 +3866,18 @@
      $x['Host'] = ($tbFtpHost.Text.Trim() -replace '^(ftps?://)', '').TrimEnd('/')
      $x['Port'] = [int]$numFtpPort.Value
      $x['User'] = $tbFtpUser.Text.Trim()
@@ -1324,7 +1515,7 @@
      if ($tbFtpPass.Text) {
          $x['Password'] = Protect-Secret $tbFtpPass.Text
          $tbFtpPass.Text = ''
-@@ -3635,6 +3889,25 @@
+@@ -3635,6 +3903,25 @@
          [void](Invoke-BackendUi -ExtraArgs @('-TestOnly', '-FtpOnly') -Title 'Проверка подключения к FTP' -IsTest $true -Owner $main -ShotName 'test-ftp')
      })
  
@@ -1350,7 +1541,7 @@
  # ===========================================================================
  # Раздел: Облачное хранение
  # ===========================================================================
-@@ -3690,7 +3963,7 @@
+@@ -3690,7 +3977,7 @@
  $numClSpeed = New-Number 0 1000000 0 110
  $rClSpeed = Add-Row $clGrid 'Ограничить скорость, КБ/с' $numClSpeed '0 - без ограничения.'
  $chkClLogs = New-Check 'Выгружать отчёты (логи) в облако'
@@ -1359,7 +1550,7 @@
  $btnClTest = New-Button 'Проверить подключение' 0 'accent'
  $rClTest = Add-Row $clGrid '' $btnClTest 'Проверка входа, создания папки, записи и удаления тестового файла.'
  $clScroll.Controls.Add($clGrid)
-@@ -3854,14 +4127,14 @@
+@@ -3854,14 +4141,14 @@
  $numFree = New-Number 0 10000 5
  $rFree = Add-Row $stGrid 'Минимум свободного места, ГБ' $numFree 'Если на диске меньше - бэкап не начнётся, в отчёте будет понятная ошибка.'
  $chkCompress = New-Check 'Сжимать копии в архив (экономит место и время выгрузки)'
@@ -1377,7 +1568,7 @@
  
  $chkCopy = New-Check 'Дополнительно сохранять копии в сетевую папку или на другой диск'
  $chkCopy.Font = $Script:FontBold
-@@ -4223,7 +4496,7 @@
+@@ -4223,7 +4510,7 @@
  
  $chkTg = New-Check 'Присылать сообщения в Telegram'
  $chkTg.Font = $Script:FontBold
@@ -1386,7 +1577,7 @@
  $tbTgToken = New-PasswordBox
  $tbTgToken.Width = 380
  $rTgToken = Add-Row $ntGrid 'Токен бота' $tbTgToken 'Как получить: в Telegram найдите @BotFather, отправьте /newbot, придумайте имя - он пришлёт токен вида 123456789:AAE.... Хранится в зашифрованном виде.'
-@@ -4232,7 +4505,7 @@
+@@ -4232,7 +4519,7 @@
  
  $chkMail = New-Check 'Присылать письма на почту'
  $chkMail.Font = $Script:FontBold
@@ -1395,7 +1586,7 @@
  $tbSmtp = New-TextBox 260
  $numSmtpPort = New-Number 1 65535 587 80
  $chkSmtpSsl = New-Check 'Шифрование (STARTTLS)' $true
-@@ -4257,7 +4530,7 @@
+@@ -4257,7 +4544,7 @@
  $chkTray = New-Check 'Показывать значок возле часов (зелёный - всё хорошо, красный - ошибка)'
  $rTray = Add-Row $ntGrid 'Значок на панели задач' $chkTray 'Значок запускается вместе с Windows. По нему видно состояние последнего бэкапа, при ошибке появляется всплывающее сообщение. Правой кнопкой мыши - быстрые действия.'
  $btnNtTest = New-Button 'Отправить проверочное сообщение' 0 'accent'
@@ -1404,7 +1595,7 @@
  $ntScroll.Controls.Add($ntGrid)
  $tabNotify.Controls.Add($ntScroll)
  
-@@ -4362,7 +4635,7 @@
+@@ -4362,7 +4649,7 @@
  }
  $dayPanel = New-Ctl FlowLayoutPanel @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false }
  $dayPanel.Controls.AddRange(@($rbDaily, $rbDays, $daysLine))
@@ -1413,7 +1604,7 @@
  $chkLoggedOff = New-Check 'Выполнять, даже если я не вошёл в Windows'
  $rLoggedOff = Add-Row $scGrid 'Когда я не в системе' $chkLoggedOff 'Понадобится ввести пароль Windows. Без этой галочки бэкап выполняется, только пока вы вошли в систему (экран можно заблокировать).'
  $numRetries = New-Number 0 5 1 60
-@@ -4469,9 +4742,9 @@
+@@ -4469,9 +4756,9 @@
  $rsPanel = New-Ctl Panel @{ Dock = 'Bottom'; Height = 250 }
  $rsGrid = New-Grid 190
  $lblRsSel = New-Ctl Label @{ AutoSize = $true; MaximumSize = (Sz 640 0); Text = 'Выберите копию в списке выше.'; ForeColor = $Script:C.Gray }
@@ -1425,7 +1616,7 @@
  $rbRsNew = New-Ctl RadioButton @{ Text = 'В новую базу:'; AutoSize = $true; Checked = $true; Margin = (Pad 3 6 3 3) }
  $tbRsName = New-TextBox 260
  $rbRsOver = New-Ctl RadioButton @{ Text = 'Заменить существующую (осторожно)'; AutoSize = $true; Margin = (Pad 16 6 3 3) }
-@@ -4815,12 +5088,15 @@
+@@ -4815,12 +5102,15 @@
          $d = Join-Path $root (Get-SafeName $n)
          if (-not (Test-Path -LiteralPath $d -PathType Container)) { $null = New-Item -ItemType Directory -Path $d -Force -ErrorAction SilentlyContinue }
      }
@@ -1441,7 +1632,7 @@
      Start-Process explorer.exe -ArgumentList ('"' + $root + '"')
  }
  
-@@ -5039,13 +5315,129 @@
+@@ -5039,13 +5329,129 @@
      [void]$f.ShowDialog($main)
      if ($Script:WizResult) {
          Write-StorageTab
@@ -1572,7 +1763,7 @@
  $main.Add_Shown({
          $Script:UiReady = $true
          $Script:AllowTaskQuery = $true
-@@ -5061,7 +5453,7 @@
+@@ -5061,7 +5467,7 @@
          # фоновое сканирование. Главное окно к этому моменту уже открыто.
          try { $Script:FoundItems = @(Read-DiscoveryCache) } catch { }
          try { Update-MainList } catch { $Script:SelfTestLog.Add("[MAINLIST] $($_.Exception.Message)") }
@@ -1592,7 +1783,23 @@
  Версия 1.3.2: усилены проверки безопасности SFTP и временной рабочей папки, проверка сертификата SQL Server по умолчанию не отключается; добавлены настройки TLS для MySQL/PostgreSQL. Доработан интерфейс — тёмная тема, компактный главный экран с основными действиями и тремя карточками, выдвижная панель настроек по кнопке с шестерёнкой вместо постоянного бокового меню. На главном экране сразу показываются все найденные базы с отдельной галочкой «Резервировать», а при ручном запуске можно выбрать папку для копий. Добавлены выбор основной папки хранения, автоматическая загрузка индивидуальных настроек, мастер первоначальной настройки, ускорен запуск. Все возможности предыдущих версий сохранены.
  
  ## Изменения интерфейса, логики отображения и производительности
-@@ -456,4 +458,69 @@
+@@ -281,6 +283,7 @@
+ | `OneC.TimeoutSec` | 14400 | максимальное время выгрузки |
+ | `OneC.OneCMode` | `dt` | `dt` — выгрузка через конфигуратор; `copy` — копия файла `1Cv8.1CD` (только файловые базы, без остановки работы) |
+ | `OneC.KickUsers` / `KickWaitMin` / `KickMessage` | false / 5 / — | (серверные базы) предупредить пользователей, подождать и завершить их сеансы перед выгрузкой |
++| `KickUsers` (MySQL, PostgreSQL, MSSQL) | false | перед копией завершить все соединения выбранных баз; если прав не хватает — предупреждение в журнале и копирование продолжается |
+ | `OneC.RasServer` / `ClusterUser` / `ClusterPassword` / `RacPath` | `сервер:1545` / — | адрес службы `ras`, администратор кластера 1С, путь к `rac.exe` (если не найден сам) |
+ | `Job.Databases` | `["*"]` | список баз или `*` для всех (кроме системных) |
+ | `Job.Exclude` | `[]` | маски исключений, например `test*` |
+@@ -306,6 +309,7 @@
+ - **Копирование только изменений** — для папок/файлов и SQL Server: раз в N дней (по умолчанию 7) полная копия, в остальные дни только изменения. Восстановление само соединяет полную копию и изменения.
+ - **1С без остановки** — режим `copy`: копия файла `1Cv8.1CD` без конфигуратора (при занятом файле — через теневую копию Windows, нужны права администратора).
+ - **Отключение пользователей 1С** на сервере перед выгрузкой `.dt` (через `rac`/`ras`): предупреждение, ожидание, блокировка сеансов, после выгрузки блокировка снимается.
++- **Отключение пользователей всех серверных СУБД** — MySQL, PostgreSQL и SQL Server: галка «Перед копией отключить пользователей от базы» завершает все соединения выбранных баз прямо перед копированием (SQL Server закрывает вход до конца копирования и открывает сразу после). Нужные права: `CONNECTION_ADMIN`/`SUPER`, суперпользователь или `pg_signal_backend`, `db_owner`; при нехватке прав в журнале предупреждение и копирование продолжается.
+ - **Перенос настроек** на другой компьютер — файл `.dbbk`, зашифрованный вашим паролем (раздел «Папка и хранение копий»).
+ - **1С через выгрузку .dt** — работает и для серверных баз 1С, база может быть открыта пользователями (нужна платформа 1С на этом компьютере).
+ - **Уведомления в Telegram и на почту** — итог после каждого запуска или только при проблемах; к письму с ошибкой прикладывается отчёт.
+@@ -456,4 +460,78 @@
  - восстановление с заменой не уничтожает прежние данные до успешной загрузки новых; опись копии (пути, метка времени) проверяется на подмену;
  - ZIP проверяется по SHA-256 каждого файла (встроенная распаковка .NET не проверяет CRC); скрытые файлы теперь архивируются, проверяются и восстанавливаются;
  - обнаружение: клиенты ищутся и в стандартных каталогах, запросы идут с таймаутом без ожидания пароля, ошибки клиента не попадают в список баз, быстрая проверка не выдаёт «Найдена» за подтверждённую; SQLite, Access и DBF определяются по заголовку файла в просматриваемых папках;
@@ -1664,6 +1871,15 @@
 +- **Итог в той же строке.** После завершения строка показывает «Выполнено за 3:45 · записей журнала: 142». Существующая строка стадии (текущее действие движка) и полоса прогресса остались как были.
 +
 +Проверено статически: pslint — 14 файлов, 348 функций, 0 замечаний; изменена только функция `Show-RunWindow`; пины tests не затронуты; UTF-8 BOM + LF сохранены.
++
++## Отключение пользователей при копировании
++
++- **Галка для всех серверных типов.** «Перед копией отключить пользователей от базы» есть у MySQL, PostgreSQL и SQL Server (раньше — только у серверных баз 1С). Программа завершает все соединения выбранных баз прямо перед их копированием и пишет в журнал, сколько соединений закрыто.
++- **SQL Server: вход закрыт на всё время копии.** База переводится в однопользовательский режим (`SINGLE_USER WITH ROLLBACK IMMEDIATE`) — новые пользователи не могут подключиться, пока копия не готова; вход открывается сразу после успешного `BACKUP DATABASE`, а при любой ошибке — в блоке `finally`. Если открыть вход не удалось, журнал подскажет команду для ручного исправления.
++- **Права.** MySQL — `GRANT CONNECTION_ADMIN ON *.*` (8+) или `SUPER` (5.x, MariaDB); PostgreSQL — суперпользователь или роль `pg_signal_backend`; SQL Server — право изменять базу (роль `db_owner`). Формулировки есть в подсказках внизу окна задания. Без нужных прав в журнале появляется предупреждение с причиной, копирование продолжается как раньше.
++- **Что не менялось.** Файловые базы и файловые 1С — без изменений (там нужен монопольный доступ, отключать некого). Режим проверки (`-TestOnly`) пользователей не отключает. Для серверных 1С — прежний поток с предупреждением, ожиданием и завершением сеансов через `rac`.
++
++Проверено статически: pslint — 14 файлов, 348 функций, 0 замечаний; изменены `Invoke-MySqlJob`, `Invoke-PostgreSqlJob`, `Invoke-MsSqlJob`, `Show-JobEditor` и тексты подсказок по типам; пины tests не затронуты; UTF-8 BOM + LF сохранены.
 --- a/AUDIT-REPORT.md
 +++ b/AUDIT-REPORT.md
 @@ -1,4 +1,4 @@
@@ -1672,7 +1888,7 @@
  
  ## 0. Главное: что проверялось и чем
  
-@@ -203,3 +203,235 @@
+@@ -203,3 +203,260 @@
  
  - Windows PowerShell 5.1 Parser API для каждого `.ps1`; исполнение `tests/test-*.ps1`; запуск WinForms; клики/потоки/DPI/доступность; фактические ACL на Windows; Планировщик; реальное резервное копирование и восстановление для MySQL/MariaDB, PostgreSQL, SQL Server, SQLite, Access/DBF и 1С; SFTP/FTPS/rclone; проверка TLS на сетевом уровне; нагрузочное тестирование и поведение после внезапного завершения процесса.
  - В текущем повторном аудите дополнительно сверены параметры SFTP HostKey, TLS MySQL/MariaDB и sqlcmd с документацией поставщиков. Эти внешние документы уточняют контракт параметров, но не заменяют интеграционные испытания на Windows. Следовательно, эта сборка прошла статическую инженерную проверку, но **не является подтверждённой эксплуатационными испытаниями Windows-сборкой**.
@@ -1908,6 +2124,31 @@
 +- Пины tests на изменяемые места отсутствуют: литералов «Прошло», `JobPos`, `lblInfo` в tests нет; пин `timer.Interval = 500` не задет.
 +
 +**НЕ проверено:** запуск на Windows — внешний вид строки, перенос длинного пути копий, поведение при увеличенном DPI.
++
++## 22. Отключение пользователей всех серверных СУБД перед копией (18.12.2026)
++
++### Что сделано
++
++Галка «Перед копией отключить пользователей от базы» (`KickUsers`) работала только для серверных баз 1С. Расширена на MySQL, PostgreSQL и SQL Server:
++
++- **MySQL** (`Invoke-MySqlJob`): перед каждым дампом из `information_schema.processlist` выбираются соединения выбранной базы (своё не трогается) и завершаются по одному `KILL`. Итог в журнале: сколько закрыто; частичный отказ — WARN. Права: `CONNECTION_ADMIN` (8+) или `SUPER` (5.x, MariaDB).
++- **PostgreSQL** (`Invoke-PostgreSqlJob`): перед каждым дампом `pg_terminate_backend(pid)` по `pg_stat_activity` для выбранной базы (собственный pid исключается), счётчик закрытых подключений в журнале. Права: суперпользователь или роль `pg_signal_backend`.
++- **SQL Server** (`Invoke-MsSqlJob`): перед `BACKUP DATABASE` база переводится в `SET SINGLE_USER WITH ROLLBACK IMMEDIATE` — соединения разрываются и вход закрыт до конца копии; сразу после успешного `BACKUP` — `SET MULTI_USER`, при любой ошибке — в блоке `finally` (дважды не открывает: флаг `$kick` снимается). Если открыть не удалось — ERROR с командой ручного исправления. Права: изменять базу (например, `db_owner`).
++- **Отказ по правам — не фатален**: WARN с перечнем нужных прав, копирование продолжается (как для незаполненного FTP).
++- **UI** (`Show-JobEditor`): строка «Пользователи в базе» показывается для `MySQL/PostgreSQL/MSSQL`; у СУБД скрыты «предупредить за N мин» (предупреждение пользователей — только 1С), подсказка строки и `TypeHelp` перечисляют нужные права; галка сохраняется в конфиг (`KickUsers`).
++- `-TestOnly` (проверка подключения) — отключение не выполняется.
++
++### Что не менялось
++
++Файловые базы и файловые 1С (монопольный доступ по-прежнему вручную), поток 1С `rac` (предупреждение → ожидание → терминирование → снятие блокировки), разбор дампов, `Get-JobType`, формат конфига (`KickUsers` уже был известным ключом), тексты карточек главного экрана.
++
++### Проверено статически
++
++- `tools/pslint.py` по 14 файлам: **348 функций, 0 замечаний**; BOM + LF 14/14.
++- Сверка с HEAD: в движке — ровно `Invoke-MySqlJob`, `Invoke-PostgreSqlJob`, `Invoke-MsSqlJob`; в менеджере — `Show-JobEditor` и тексты `TypeHelp` (верхнеуровневый блок); остальные функции не менялись.
++- Пины tests: литералов `KickUsers`, `SINGLE_USER`, `processlist`, `pg_terminate` в tests нет; негативные пины test-ui-audit — без новых срабатываний (сверено со HEAD).
++
++**НЕ проверено:** запуск на Windows — фактическое отключение соединений, поведение прав на реальных серверах, повторный вход пользователей после открытия.
 --- a/tests/test-engine-safety.ps1
 +++ b/tests/test-engine-safety.ps1
 @@ -1,4 +1,4 @@
