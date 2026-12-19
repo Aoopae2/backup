@@ -1561,6 +1561,7 @@ function Show-RunWindow {
     $btnFolder.Add_Click({
             $root = $(if ($RootOverride) { $RootOverride } else { Get-BackupRoot })
             if (-not (Test-Path -LiteralPath $root)) { $null = New-Item -ItemType Directory -Path $root -Force }
+            $Script:FolderOkAt = $null
             Start-Process explorer.exe -ArgumentList ('"' + $root + '"')
         })
     $btnLog.Add_Click({
@@ -2463,10 +2464,15 @@ function Show-ScanDialog {
 # ---------------------------------------------------------------------------
 # История запусков
 # ---------------------------------------------------------------------------
+$Script:HistCache = $null
 function Get-RunHistory([int]$Max = 200) {
     $dir = Get-LogDir
     if (-not (Test-Path -LiteralPath $dir)) { return }
     $files = @(Get-ChildItem -LiteralPath $dir -Filter 'backup_*.log' -File | Where-Object { $_.Name -match '^backup_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.log$' } | Sort-Object Name -Descending | Select-Object -First $Max)
+    # Кэш по составу файлов (имя, размер, время изменения): пока журнал не
+    # менялся, повторные открытия вкладки не перечитывают сотни файлов.
+    $sig = "$Max|" + (@($files | ForEach-Object { '{0}:{1}:{2}' -f $_.Name, $_.Length, $_.LastWriteTimeUtc.Ticks }) -join '|')
+    if ($Script:HistCache -and $Script:HistCache.Sig -eq $sig) { return $Script:HistCache.Runs }
     $list = foreach ($fi in $files) {
         $edges = Read-LogEdges $fi.FullName
         $head = @($edges.Head) -join ' '
@@ -2483,7 +2489,9 @@ function Get-RunHistory([int]$Max = 200) {
         $txt = switch ($code) { 0 { 'Успешно' } 1 { 'Успешно, есть предупреждения' } 2 { 'Есть ошибки' } 3 { 'Критическая ошибка' } default { 'Не завершён' } }
         [pscustomobject]@{ When = $when; Kind = $kind; Code = $code; Text = $txt; Errors = $errs; Warnings = $warns; Path = $fi.FullName }
     }
-    return @($list | Where-Object { $_ -and $_.Path })
+    $runs = @($list | Where-Object { $_ -and $_.Path })
+    $Script:HistCache = @{ Sig = $sig; Runs = $runs }
+    return $runs
 }
 
 function Get-CodeColor([int]$code) {
@@ -3556,7 +3564,17 @@ function Invoke-SelectAllDbs([bool]$On) {
 function Update-Overview {
     param([switch]$NoList)
     $root = Get-BackupRoot
-    $exists = Test-Path -LiteralPath $root
+    # Доступность папки - запрос к диску (на сетевом пути заметно на каждом
+    # обновлении). Кэшируем на 30 с, как Get-TaskState; создание папки
+    # сбрасывает кэш, чтобы карточка сразу показала «папка доступна».
+    if ($Script:FolderOkRoot -eq $root -and $Script:FolderOkAt -and ((Get-Date) - $Script:FolderOkAt).TotalSeconds -lt 30) {
+        $exists = $Script:FolderOkVal
+    } else {
+        $exists = Test-Path -LiteralPath $root
+        $Script:FolderOkRoot = $root
+        $Script:FolderOkAt = Get-Date
+        $Script:FolderOkVal = $exists
+    }
     $cardFolder.Value.Text = $root
     $cardFolder.Value.ForeColor = $Script:C.Text
     try { $Script:Tip.SetToolTip($cardFolder.Value, $root) } catch { }
@@ -5044,12 +5062,15 @@ function Ensure-BackupFolders {
         $d = Join-Path $root (Get-SafeName $n)
         if (-not (Test-Path -LiteralPath $d -PathType Container)) { $null = New-Item -ItemType Directory -Path $d -Force -ErrorAction SilentlyContinue }
     }
+    # Папка могла только что появиться - сбрасываем кэш доступности.
+    $Script:FolderOkAt = $null
     return $root
 }
 
 $openRoot = {
     $root = Get-BackupRoot
     if (-not (Test-Path -LiteralPath $root)) { $null = New-Item -ItemType Directory -Path $root -Force }
+    $Script:FolderOkAt = $null
     Start-Process explorer.exe -ArgumentList ('"' + $root + '"')
 }
 

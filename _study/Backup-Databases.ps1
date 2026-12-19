@@ -4555,8 +4555,16 @@ try {
     Write-Log "Универсальное резервное копирование БД v$($Script:Version)$modeText"
     Write-Log ('#' * 78)
 
+    # Тайминги этапов: по логу видно, куда ушло время на слабой машине
+    # (чтение настроек, хранилище, службы, итоги) - помогает диагностировать
+    # тормоза без перехвата машины.
+    $phaseSw = [System.Diagnostics.Stopwatch]::StartNew()
     $Script:Cfg = Import-BackupConfig $ConfigPath
+    Write-Log ("Этап «чтение настроек»: {0:N2} с" -f $phaseSw.Elapsed.TotalSeconds)
+    $phaseSw = [System.Diagnostics.Stopwatch]::StartNew()
     Initialize-Storage
+    Write-Log ("Этап «подготовка хранилища»: {0:N2} с" -f $phaseSw.Elapsed.TotalSeconds)
+    $phaseSw = [System.Diagnostics.Stopwatch]::StartNew()
     # Защита от одновременного запуска
     foreach ($mn in @('Global\UniversalDbBackupScript', 'Local\UniversalDbBackupScript')) {
         try { $mutex = New-Object System.Threading.Mutex($false, $mn); break } catch { $mutex = $null }
@@ -4658,6 +4666,7 @@ try {
         Write-ErrorDetails $_ 'Облако недоступно - копии будут без выгрузки в облако'
     }
 
+    Write-Log ("Этап «службы и проверки»: {0:N2} с" -f $phaseSw.Elapsed.TotalSeconds)
     $jobsToRun = @($Script:Cfg.Jobs)
     if ($FtpOnly) { $jobsToRun = @(); Write-Log 'Режим проверки хранилищ (FTP и сетевая папка): задания не выполняются' }
     # Имена можно передать и через запятую одной строкой (так их передаёт
@@ -4709,6 +4718,7 @@ try {
     Write-ErrorDetails $_ 'КРИТИЧЕСКАЯ ОШИБКА - выполнение остановлено'
 } finally {
     # ---- Итоги ----
+    $phaseSw = [System.Diagnostics.Stopwatch]::StartNew()
     $dur = (Get-Date) - $Script:StartTime
     Write-Log ('#' * 78)
     Write-Log 'ИТОГИ'
@@ -4794,6 +4804,7 @@ try {
     }
     try { Send-RunReport } catch { Write-Log "Не удалось отправить уведомление: $($_.Exception.Message)" WARN }
     if ($Script:CopyDrive) { Remove-PSDrive -Name $Script:CopyDrive -Scope Script -Force -ErrorAction SilentlyContinue }
+    Write-Log ("Этап «итоги, отчёт и уведомления»: {0:N2} с" -f $phaseSw.Elapsed.TotalSeconds)
 
     if ($mutex) {
         if ($mutexOwned) { try { $mutex.ReleaseMutex() } catch { } }
