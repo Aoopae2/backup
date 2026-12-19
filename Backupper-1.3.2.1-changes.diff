@@ -57,7 +57,20 @@
              if ($Level -eq 'WARN' -or $Level -eq 'ERROR') {
                  [System.IO.File]::AppendAllText($Script:ErrLogFile, $line + "`r`n", $Script:Utf8Bom)
              }
-@@ -322,6 +347,10 @@
+@@ -297,7 +322,11 @@
+     $Script:ErrorCount++
+     $ex = $Err.Exception
+     Write-Log "$Context" ERROR
+-    Write-Log "  Сообщение         : $($ex.Message)" ERROR
++    # Сообщение может содержать несколько строк (список ошибок конфигурации):
++    # пишем каждую строкой лога, иначе окно и Блокнот видят только первую.
++    $msgLines = @(([string]$ex.Message) -split "`r?`n")
++    Write-Log "  Сообщение         : $($msgLines[0])" ERROR
++    for ($mi = 1; $mi -lt $msgLines.Count; $mi++) { Write-Log "  $($msgLines[$mi])" ERROR }
+     Write-Log "  Тип исключения    : $($ex.GetType().FullName)" ERROR
+     $inner = $ex.InnerException
+     $depth = 0
+@@ -322,6 +351,10 @@
  # ---------------------------------------------------------------------------
  # Вспомогательные функции
  # ---------------------------------------------------------------------------
@@ -68,7 +81,7 @@
  function Get-Opt {
      param($Obj, [string]$Name, $Default = $null)
      if ($null -ne $Obj -and $null -ne $Obj.PSObject.Properties[$Name]) {
-@@ -458,6 +487,10 @@
+@@ -458,6 +491,10 @@
      return '"' + $escaped + '"'
  }
  
@@ -79,7 +92,7 @@
  function Invoke-External {
      param(
          [Parameter(Mandatory)][string]$FilePath,
-@@ -720,6 +753,10 @@
+@@ -720,6 +757,10 @@
      return (Join-Path $desktop (Get-SafeName $rootName))
  }
  
@@ -90,7 +103,28 @@
  function Import-BackupConfig([string]$Path) {
      Write-Log "Чтение конфигурации: $Path"
      if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-@@ -849,6 +886,10 @@
+@@ -803,8 +844,18 @@
+         $ftpOn = $false
+         try { $ftpOn = Get-Bool $ftp 'Enabled' $false } catch { $problems.Add("Ftp: $($_.Exception.Message)") }
+         if ($ftpOn) {
+-            if (-not (Get-Opt $ftp 'Host' '')) { $problems.Add('Ftp: не задан Host') }
+-            if (-not (Get-Opt $ftp 'User' '')) { $problems.Add('Ftp: не задан User') }
++            $ftpHost = [string](Get-Opt $ftp 'Host' '')
++            $ftpUser = [string](Get-Opt $ftp 'User' '')
++            if (-not $ftpHost -or -not $ftpUser) {
++                # Незаполненный FTP не должен останавливать весь бэкап: загрузка
++                # и так невозможна без адреса и логина - копии остаются локальными.
++                # Раньше здесь был throw, и один незаполненный раздел ломал запуск.
++                $miss = @()
++                if (-not $ftpHost) { $miss += 'адрес (Host)' }
++                if (-not $ftpUser) { $miss += 'логин (User)' }
++                Write-Log "FTP включён, но не задан $($miss -join ' и ') - загрузка на FTP отключена, копии будут только локальными. Заполните раздел FTP в настройках." WARN
++                if ($ftp -is [System.Collections.IDictionary]) { $ftp['Enabled'] = $false } else { $ftp.Enabled = $false }
++            }
+         }
+     }
+     $ret = Get-Opt $cfg 'Retention' $null
+@@ -849,6 +900,10 @@
      return $d
  }
  
@@ -101,7 +135,7 @@
  function Initialize-WorkDir {
      $configured = [string](Get-Opt $Script:Cfg 'WorkDir' '')
      if ($configured) {
-@@ -929,6 +970,10 @@
+@@ -929,6 +984,10 @@
  # ---------------------------------------------------------------------------
  # FTP
  # ---------------------------------------------------------------------------
@@ -112,7 +146,7 @@
  function Get-FtpErrorText([Exception]$Ex) {
      $e = $Ex
      while ($null -ne $e) {
-@@ -1220,6 +1265,10 @@
+@@ -1220,6 +1279,10 @@
  # ---------------------------------------------------------------------------
  # Выбор баз
  # ---------------------------------------------------------------------------
@@ -123,7 +157,7 @@
  function Select-Databases {
      param([string[]]$Available, $Job, [string[]]$SystemDbs, $JobResult)
      $wanted = @(Get-Opt $Job 'Databases' @('*'))
-@@ -1270,6 +1319,16 @@
+@@ -1270,6 +1333,16 @@
      return "ssl-mode=REQUIRED`r`n"
  }
  
@@ -140,7 +174,7 @@
  function Invoke-MySqlJob($Job, [string]$RunDir, $JobResult) {
      $hint = 'Установите MySQL Shell/Server или MariaDB клиент (нужны mysql.exe и mysqldump.exe).'
      $mysql = Get-RequiredTool 'mysql' $hint
-@@ -1283,10 +1342,7 @@
+@@ -1283,10 +1356,7 @@
      $dumpVer = ($ver.StdOut + ' ' + $ver.StdErr).Trim()
      if (-not $dumpVer) { throw 'mysqldump --version не вернул сведения о версии.' }
      Write-Log "  Версия mysqldump: $dumpVer" DEBUG
@@ -152,7 +186,7 @@
      Write-Log "  Версия mysql: $mysqlClientVer" DEBUG
      $isMariaDbDump = $dumpVer -match '(?i)MariaDB'
      $isMariaDbClient = $mysqlClientVer -match '(?i)MariaDB'
-@@ -1750,15 +1806,21 @@
+@@ -1750,15 +1820,21 @@
      } finally { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }
  }
  
@@ -177,7 +211,7 @@
          Write-Log "  Файловая база найдена: $path (режим: копия файла 1Cv8.1CD, платформа 1С не нужна)" OK
          Invoke-OneCFileCopy $Job $path $RunDir $JobResult
          return
-@@ -1774,9 +1836,7 @@
+@@ -1774,9 +1850,7 @@
          $label = "$srv\$($Job.Ref)"
      } else {
          $path = ([string]$Job.BasePath).TrimEnd('\')
@@ -188,7 +222,7 @@
          Write-Log "  Файловая база найдена: $path" OK
          $label = $path
      }
-@@ -1808,6 +1868,10 @@
+@@ -1808,6 +1882,10 @@
  # ---------------------------------------------------------------------------
  # Архивирование и контрольные суммы
  # ---------------------------------------------------------------------------
@@ -199,7 +233,7 @@
  function New-BackupArchive([string]$SourceDir, [string]$ArchiveBase, [string]$Password) {
      $srcFiles = @(Get-ChildItem -LiteralPath $SourceDir -Recurse -File -Force)
      $srcSize = ($srcFiles | Measure-Object -Property Length -Sum).Sum
-@@ -1955,6 +2019,10 @@
+@@ -1955,6 +2033,10 @@
  # ---------------------------------------------------------------------------
  # Выполнение одного задания
  # ---------------------------------------------------------------------------
@@ -210,7 +244,7 @@
  function Invoke-BackupJob($Job, [int]$Index = 1, [int]$Total = 1) {
      $Script:UsedNames = @{}
      $name = [string]$Job.Name
-@@ -2259,6 +2327,10 @@
+@@ -2259,6 +2341,10 @@
  # ---------------------------------------------------------------------------
  # Состояние: когда каждое задание последний раз прошло успешно
  # ---------------------------------------------------------------------------
@@ -221,7 +255,7 @@
  function Get-StatePath([string]$LogDir) { return (Join-Path $LogDir '_state.json') }
  
  function Read-State([string]$LogDir) {
-@@ -2463,6 +2535,10 @@
+@@ -2463,6 +2549,10 @@
  # ---------------------------------------------------------------------------
  # Восстановление из резервной копии
  # ---------------------------------------------------------------------------
@@ -232,7 +266,7 @@
  function Get-ArchiveHashCheck([string]$Archive) {
      if (Test-Path -LiteralPath $Archive -PathType Container) {
          $hf = Join-Path $Archive '_checksums.sha256'
-@@ -2664,10 +2740,7 @@
+@@ -2664,10 +2754,7 @@
  
  function Restore-MySql($Job, [string]$Dir, $Items, $Res) {
      $mysql = Get-RequiredTool 'mysql' 'Установите клиент MySQL/MariaDB (mysql.exe).'
@@ -244,7 +278,7 @@
      $port = [int](Get-Opt $Job 'Port' 3306)
      $hostName = [string]$Job.Host
      $timeout = [int](Get-Opt $Job 'TimeoutSec' 14400)
-@@ -3307,6 +3380,10 @@
+@@ -3307,6 +3394,10 @@
  # ---------------------------------------------------------------------------
  $Script:EncMagic = 'DBBKENC1'
  
@@ -255,7 +289,7 @@
  function Get-EncKeys([string]$Password, [byte[]]$Salt) {
      $kdf = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($Password, $Salt, 200000)
      try { $k = $kdf.GetBytes(64) } finally { $kdf.Dispose() }
-@@ -3412,6 +3489,10 @@
+@@ -3412,6 +3503,10 @@
  $Script:CloudReady = $false
  $Script:CloudFailed = $false
  
@@ -266,7 +300,7 @@
  function Get-CloudTitle([string]$Kind) {
      switch ($Kind) {
          'yandex' { 'Яндекс Диск' } 'webdav' { 'WebDAV' } 's3' { 'S3' } 'sftp' { 'SFTP' } 'rclone' { 'rclone' } default { $Kind }
-@@ -3943,6 +4024,10 @@
+@@ -3943,6 +4038,10 @@
      return $del.ToArray()
  }
  
@@ -277,7 +311,7 @@
  function Get-ChainsPath([string]$Safe) { return (Join-Path (Join-Path $Script:BackupRoot $Safe) '_chains.json') }
  
  function Read-Chains([string]$Safe) {
-@@ -4055,6 +4140,10 @@
+@@ -4055,6 +4154,10 @@
  # ---------------------------------------------------------------------------
  # История запусков (для недельной сводки)
  # ---------------------------------------------------------------------------
@@ -288,7 +322,7 @@
  function Get-HistoryPath([string]$LogDir) { return (Join-Path $LogDir '_history.json') }
  
  function Read-History([string]$LogDir) {
-@@ -4159,11 +4248,42 @@
+@@ -4159,11 +4262,42 @@
  # ---------------------------------------------------------------------------
  # Плановая проверка: последняя копия каждого задания восстанавливается во временную базу
  # ---------------------------------------------------------------------------
@@ -332,7 +366,7 @@
      foreach ($j in @($Script:Cfg.Jobs)) {
          $n = [string]$j.Name
          if ($wanted.Count -gt 0 -and $wanted -notcontains $n) { continue }
-@@ -4203,6 +4323,10 @@
+@@ -4203,6 +4337,10 @@
  # ---------------------------------------------------------------------------
  # 1С: копия файла базы 1Cv8.1CD и отключение пользователей серверной базы
  # ---------------------------------------------------------------------------
@@ -343,7 +377,7 @@
  function Test-IsAdmin {
      try { return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { return $false }
  }
-@@ -4523,9 +4647,10 @@
+@@ -4523,9 +4661,10 @@
  
      $jobsToRun = @($Script:Cfg.Jobs)
      if ($FtpOnly) { $jobsToRun = @(); Write-Log 'Режим проверки хранилищ (FTP и сетевая папка): задания не выполняются' }
@@ -356,7 +390,7 @@
      if ($wanted.Count -gt 0 -and -not $FtpOnly) {
          foreach ($w in $wanted) {
              if (-not ($jobsToRun | Where-Object { [string]$_.Name -eq $w })) { throw "Задание '$w' не найдено в конфиге" }
-@@ -4662,4 +4787,7 @@
+@@ -4662,4 +4801,7 @@
          $mutex.Dispose()
      }
  }
@@ -538,7 +572,88 @@
  # Инкрементальное чтение лога для активного окна. Раньше каждые 300 мс
  # перечитывался весь файл с начала: на длинном бэкапе это создавало лишнюю
  # нагрузку на диск и интерфейс. Теперь читаются только добавленные байты.
-@@ -1411,8 +1487,11 @@
+@@ -1248,7 +1324,7 @@
+ 
+     # Верх: стадия и прогресс
+     $top = New-Ctl Panel @{ Dock = 'Top'; Height = 78; Padding = (Pad 16 10 16 8); BackColor = $Script:C.Header }
+-    $lblStage = New-Ctl Label @{ Text = 'Запуск...'; AutoSize = $false; Dock = 'Top'; Height = 28; Font = $Script:FontBig }
++    $lblStage = New-Ctl Label @{ Text = 'Подготовка: чтение настроек...'; AutoSize = $false; AutoEllipsis = $true; Dock = 'Top'; Height = 28; Font = $Script:FontBig }
+     $progress = New-Ctl ProgressBar @{ Dock = 'Top'; Height = 18; Style = 'Marquee'; MarqueeAnimationSpeed = 30 }
+     $top.Controls.Add($progress); $top.Controls.Add($lblStage)
+ 
+@@ -1282,7 +1358,7 @@
+ 
+     $f.Controls.Add($rtbHolder); $f.Controls.Add($banner); $f.Controls.Add($top); $f.Controls.Add($bottom)
+ 
+-    $st = @{ Items = (New-Object System.Collections.Generic.List[object]); Count = 0; Done = $false; LogPath = $ViewFile; Exit = -1; Jobs = 0; Offset = [long]0; Pending = ''; Decoder = [System.Text.Encoding]::UTF8.GetDecoder() }
++    $st = @{ Items = (New-Object System.Collections.Generic.List[object]); Count = 0; Done = $false; LogPath = $ViewFile; Exit = -1; Jobs = 0; Offset = [long]0; Pending = ''; Decoder = [System.Text.Encoding]::UTF8.GetDecoder(); JobLabel = '' }
+     if ($Run) { $st.LogPath = $Run.Log }
+ 
+     $renderItem = {
+@@ -1326,6 +1402,7 @@
+         $t = $Matches[1]; $lvl = $Matches[2]; $msg = $Matches[3]
+         if ($msg -match '^[=#]{10,}$') { return }
+         $isHead = $false
++        $stageNew = $null
+         if ($msg -match '^ЗАДАНИЕ \[(\d+)/(\d+)\]: (.+?)  \(') {
+             $isHead = $true
+             $i = [int]$Matches[1]; $n = [int]$Matches[2]; $jn = $Matches[3]
+@@ -1334,22 +1411,48 @@
+             $progress.Value = [Math]::Min($progress.Maximum, ($i - 1) * 10 + 1)
+             $verb = 'Копирование'
+             if ($IsTest) { $verb = 'Проверка' }
+-            $lblStage.Text = "$verb - задание $i из ${n}: $jn"
++            $stageNew = "$verb - задание $i из ${n}: $jn"
++            $st.JobLabel = $stageNew
+         } elseif ($msg -eq 'ИТОГИ') {
+             $isHead = $true
+             $progress.Style = 'Continuous'
+             $progress.Value = $progress.Maximum
+-            $lblStage.Text = 'Подведение итогов...'
++            $stageNew = 'Подведение итогов...'
++            $st.JobLabel = ''
++        } elseif ($msg -match '^Конфигурация корректна, заданий: (\d+)$') {
++            # Число заданий известно - переключаем полосу с бегущей на счётную:
++            # до первого задания видно, что программа пошла дальше настроек.
++            $stageNew = 'Настройки проверены'
++            $total = [int]$Matches[1]
++            if ($total -gt 0) {
++                $progress.Style = 'Continuous'
++                $progress.Maximum = $total * 10
++                $progress.Value = 1
++            }
++        } elseif ($msg -like 'Чтение конфигурации*') {
++            $stageNew = 'Чтение настроек...'
++        } elseif ($msg -like 'Папка резервных копий*') {
++            $stageNew = 'Проверка папки для копий...'
++        } elseif ($msg -like '  Проверка доступности*') {
++            $stageNew = 'Проверка сервера, порта и баз...'
+         } elseif ($msg -like 'Проверка FTP-сервера*') {
+-            $lblStage.Text = 'Проверка FTP-сервера...'
++            $stageNew = 'Проверка FTP-сервера...'
+         } elseif ($msg -like 'Выгрузка логов на FTP*') {
+-            $lblStage.Text = 'Выгрузка логов на FTP...'
++            $stageNew = 'Выгрузка логов на FTP...'
+         } elseif ($msg -match '^(ПРОВЕРОЧНОЕ )?ВОССТАНОВЛЕНИЕ') {
+             $isHead = $true
+-            $lblStage.Text = 'Восстановление из копии...'
++            $stageNew = 'Восстановление из копии...'
+         } elseif ($msg -like '*Распаковка копии*') {
+-            $lblStage.Text = 'Распаковка копии...'
++            $stageNew = 'Распаковка копии...'
+         }
++        if ($null -eq $stageNew -and $lvl -ne 'DEBUG') {
++            # Строка состояния вместо «просто загрузки»: показываем последнее
++            # действие движка (чтение настроек, выгрузку архива, текст ошибки),
++            # а внутри задания - вместе с его именем.
++            $stageNew = $msg
++            if ($st.JobLabel) { $stageNew = "$($st.JobLabel): $msg" }
++        }
++        if ($null -ne $stageNew) { $lblStage.Text = $stageNew }
+         if ($msg -match 'Код выхода: (\d)') { $st.Exit = [int]$Matches[1] }
+         $it = @{ T = $t; L = $lvl; M = $msg; Head = $isHead }
+         $st.Items.Add($it)
+@@ -1411,8 +1514,11 @@
          $delta = Read-LogDelta -Path $path -Offset $st.Offset -Decoder $st.Decoder -Pending $st.Pending
          $st.Offset = [long]$delta.Offset; $st.Pending = [string]$delta.Pending
          if ($delta.Decoder) { $st.Decoder = $delta.Decoder }
@@ -552,7 +667,7 @@
              $rtb.SelectionStart = $rtb.TextLength
              $rtb.ScrollToCaret()
          }
-@@ -1608,9 +1687,9 @@
+@@ -1608,9 +1714,9 @@
      $cbType = New-Ctl ComboBox @{ DropDownStyle = 'DropDownList'; Width = 380 }
      foreach ($k in $Script:TypeInfo.Keys) { [void]$cbType.Items.Add($Script:TypeInfo[$k].Title) }
      $rows = @{}
@@ -564,7 +679,7 @@
      $chkEnabled = New-Check 'Задание включено (участвует в бэкапе)' (Get-BoolOr $j.Enabled $true)
      $rows.Enabled = Add-Row $grid '' $chkEnabled
  
-@@ -1621,7 +1700,7 @@
+@@ -1621,7 +1727,7 @@
      $numPort = New-Number 0 65535 0 100
      $rows.Port = Add-Row $grid 'Порт' $numPort ' '
      $chkWin = New-Check 'Входить под текущей учётной записью Windows' (Get-BoolOr $j.UseWindowsAuth $false)
@@ -573,7 +688,7 @@
      $chkDbSsl = New-Check 'Требовать шифрование TLS' (Get-BoolOr $j.UseSsl $false)
      $rows.DbSsl = Add-Row $grid 'Защита соединения' $chkDbSsl 'MySQL: ssl-mode=REQUIRED; PostgreSQL: PGSSLMODE=require. Требует шифрование канала, но не проверяет имя и сертификат сервера. Включайте, если сервер настроен для TLS.'
      $chkTrustCert = New-Check 'Доверять сертификату сервера без проверки' (Get-BoolOr $j.TrustServerCertificate $false)
-@@ -1672,7 +1751,7 @@
+@@ -1672,7 +1778,7 @@
      # 1С: выгрузка .dt
      $rbIbFile = New-Ctl RadioButton @{ Text = 'Файловая (папка с файлом 1Cv8.1CD)'; AutoSize = $true }
      $rbIbSrv = New-Ctl RadioButton @{ Text = 'Серверная (на сервере 1С:Предприятия)'; AutoSize = $true; Margin = (Pad 14 3 3 3) }
@@ -582,7 +697,7 @@
      $tbIbPath = New-TextBox 380 ([string]$j.BasePath)
      $btnIbBrowse = New-Button 'Обзор...'
      $rows.IbPath = Add-Row $grid 'Папка базы 1С' (New-Line @($tbIbPath, $btnIbBrowse)) 'Папка, где лежит 1Cv8.1CD, например \\PC-BUH\1CBases\Buh.'
-@@ -2158,8 +2237,27 @@
+@@ -2158,8 +2264,27 @@
      return , $res
  }
  
@@ -612,7 +727,7 @@
      # Поле диапазона и кнопка находятся в первой строке, пояснение — отдельно.
      # Длинный текст больше не выталкивает кнопку за край на узких окнах.
      $top = New-Ctl TableLayoutPanel @{ Dock = 'Top'; Height = 84; ColumnCount = 1; RowCount = 2; Padding = (Pad 8 6 8 4) }
-@@ -2169,32 +2267,77 @@
+@@ -2169,32 +2294,77 @@
      $topRow = New-Ctl FlowLayoutPanel @{ Dock = 'Fill'; WrapContents = $true; FlowDirection = 'LeftToRight'; Margin = (Pad 0 0 0 0) }
      $tbRange = New-TextBox 260 (Get-LocalRange)
      $btnGo = New-Button 'Искать' 0 'accent'
@@ -698,7 +813,7 @@
          $batch = 200; $done = 0; $found = 0
          for ($s = 0; $s -lt $targets.Count -and -not $state.Cancel; $s += $batch) {
              $pend = @()
-@@ -2213,58 +2356,68 @@
+@@ -2213,58 +2383,68 @@
              foreach ($p in $pend) {
                  $ok = $false
                  try { $ok = ($p[3] -and $p[3].IsCompleted -and -not $p[3].IsFaulted -and $p[2].Connected) } catch { }
@@ -803,7 +918,7 @@
          $f.Show(); [System.Windows.Forms.Application]::DoEvents()
          $tbRange.Text = '127.0.0.1-3'
          & $runScan
-@@ -2273,6 +2426,11 @@
+@@ -2273,6 +2453,11 @@
          return
      }
      [void]$f.ShowDialog($main)
@@ -815,7 +930,7 @@
  }
  
  # ---------------------------------------------------------------------------
-@@ -2283,8 +2441,9 @@
+@@ -2283,8 +2468,9 @@
      if (-not (Test-Path -LiteralPath $dir)) { return }
      $files = @(Get-ChildItem -LiteralPath $dir -Filter 'backup_*.log' -File | Where-Object { $_.Name -match '^backup_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.log$' } | Sort-Object Name -Descending | Select-Object -First $Max)
      $list = foreach ($fi in $files) {
@@ -827,7 +942,7 @@
          $code = -1; $errs = ''; $warns = ''
          for ($i = $lines.Count - 1; $i -ge 0 -and $i -ge $lines.Count - 60; $i--) {
              if ($lines[$i] -match 'Ошибок: (\d+), предупреждений: (\d+)\. Код выхода: (\d)') { $errs = $Matches[1]; $warns = $Matches[2]; $code = [int]$Matches[3]; break }
-@@ -2692,6 +2851,10 @@
+@@ -2692,6 +2878,10 @@
  $fitOvCols = {
      try {
          $w = [int]$lvOv.ClientSize.Width - 6
@@ -838,7 +953,7 @@
          if ($w -lt 360) { Fit-ListViewLastColumn $lvOv; return }
          # Первые колонки имеют понятные минимумы, длинные значения получают
          # больше места. Последняя колонка забирает остаток, без горизонтального
-@@ -2703,7 +2866,7 @@
+@@ -2703,7 +2893,7 @@
          $what = [int][Math]::Max(130, [Math]::Round($w * 0.20))
          $status = [int][Math]::Max(110, $w - $reserve - $name - $type - $machine - $what)
          $widths = @($reserve, $name, $type, $machine, $what, $status)
@@ -847,7 +962,7 @@
      } catch { try { Fit-ListViewLastColumn $lvOv } catch { } }
  }
  $lvOv.Add_Resize({ & $fitOvCols })
-@@ -2910,7 +3073,7 @@
+@@ -2910,7 +3100,7 @@
          # при сбое оформления карточек найденные базы оставались невидимыми.
          $mainError = ''
          try { Update-MainList } catch { $mainError = $_.Exception.Message }
@@ -856,7 +971,7 @@
  
          if ($mainError) {
              Set-FoundStatus "Найдено баз: $n, но главный список не удалось обновить: $mainError" $Script:C.Red
-@@ -2947,10 +3110,13 @@
+@@ -2947,10 +3137,13 @@
      }
  }
  
@@ -872,7 +987,7 @@
          if ([string]$j.Type -ne $t) { continue }
          if ($t -eq 'OneC') {
              if ([string]$j.BaseKind -eq 'Server') {
-@@ -3138,6 +3304,16 @@
+@@ -3138,6 +3331,16 @@
  function Get-MainDbRows {
      $rows = New-Object System.Collections.Generic.List[object]
      $used = New-Object System.Collections.Generic.List[object]
@@ -889,7 +1004,7 @@
      # Каждая найденная запись строится изолированно. Раньше одна повреждённая
      # или неполная запись могла вызвать исключение и оборвать создание ВСЕГО
      # списка: обнаружение завершалось, а таблица оставалась пустой. Теперь
-@@ -3145,7 +3321,10 @@
+@@ -3145,7 +3348,10 @@
      foreach ($f in @($Script:FoundItems)) {
          if ($null -eq $f) { continue }
          try {
@@ -901,7 +1016,7 @@
              if ($j) { [void]$used.Add($j) }
              $status = [string]$f.Status
              if (-not $status) { $status = 'Найдена' }
-@@ -3360,6 +3539,7 @@
+@@ -3360,6 +3566,7 @@
  }
  
  function Update-Overview {
@@ -909,7 +1024,7 @@
      $root = Get-BackupRoot
      $exists = Test-Path -LiteralPath $root
      $cardFolder.Value.Text = $root
-@@ -3382,7 +3562,7 @@
+@@ -3382,7 +3589,7 @@
              $cardNext.Value.ForeColor = $Script:C.Amber
          }
      }
@@ -918,7 +1033,7 @@
  }
  
  # Контекстное меню связывает основные действия с конкретной выбранной базой.
-@@ -3548,13 +3728,16 @@
+@@ -3548,13 +3755,16 @@
  $chkFtp.Font = $Script:FontBold
  $rFtpOn = Add-Row $ftpGrid 'Выгрузка на FTP' $chkFtp 'Копии всегда сохраняются на этом компьютере. FTP - вторая копия на случай поломки диска, вируса-шифровальщика и т.п.' -Bold
  $tbFtpHost = New-TextBox 380
@@ -938,7 +1053,7 @@
  $tbFtpDir = New-TextBox 380
  $rFtpDir = Add-Row $ftpGrid 'Папка на сервере' $tbFtpDir 'Например /backups/office. Будет создана автоматически.'
  $chkSsl = New-Check 'Шифровать соединение (FTPS) - если сервер поддерживает'
-@@ -3562,7 +3745,7 @@
+@@ -3562,7 +3772,7 @@
  $chkIgnoreCert = New-Check 'Не проверять сертификат сервера (только для своей локальной сети)'
  $optPanel = New-Ctl FlowLayoutPanel @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false }
  $optPanel.Controls.AddRange(@($chkSsl, $chkPassive, $chkIgnoreCert))
@@ -947,7 +1062,7 @@
  $numFtpRet = New-Number 0 3650 30
  $rFtpRet = Add-Row $ftpGrid 'Хранить копии на FTP, дней' $numFtpRet '0 - никогда не удалять. Последние копии (см. раздел «Папка и хранение копий») не удаляются никогда.'
  $numFtpSpeed = New-Number 0 1000000 0 110
-@@ -3571,7 +3754,7 @@
+@@ -3571,7 +3781,7 @@
  $chkTranslit = New-Check 'Писать русские имена файлов латиницей (рекомендуется)'
  $opt2 = New-Ctl FlowLayoutPanel @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false }
  $opt2.Controls.AddRange(@($chkFtpLogs, $chkTranslit))
@@ -956,7 +1071,7 @@
  $btnFtpTest = New-Button 'Проверить подключение к FTP' 0 'accent'
  $rFtpTest = Add-Row $ftpGrid '' $btnFtpTest 'Проверка входа, создания папки, записи и удаления тестового файла.'
  $ftpScroll.Controls.Add($ftpGrid)
-@@ -3592,7 +3775,7 @@
+@@ -3592,7 +3802,7 @@
      $tbFtpUser.Text = [string]$x.User
      $tbFtpPass.Text = ''
      if ($x.Password) { $rFtpPass.Hint.Text = 'Пароль сохранён (зашифрован). Оставьте поле пустым, чтобы не менять.' }
@@ -965,7 +1080,26 @@
      $tbFtpDir.Text = [string]$x.RemoteDir
      $chkSsl.Checked = Get-BoolOr $x.UseSsl $false
      $chkPassive.Checked = Get-BoolOr $x.Passive $true
-@@ -3635,6 +3818,25 @@
+@@ -3610,6 +3820,18 @@
+     $x['Host'] = ($tbFtpHost.Text.Trim() -replace '^(ftps?://)', '').TrimEnd('/')
+     $x['Port'] = [int]$numFtpPort.Value
+     $x['User'] = $tbFtpUser.Text.Trim()
++    if ($x['Enabled'] -and (-not [string]$x['Host'] -or -not [string]$x['User'])) {
++        # Без адреса и логина загрузка невозможна: не сохраняем включённый FTP,
++        # иначе следующий бэкап упрётся в проверку настроек и остановится.
++        $x['Enabled'] = $false
++        $chkFtp.Checked = $false
++        if (-not $Script:SelfTest) {
++            $miss = @()
++            if (-not [string]$x['Host']) { $miss += 'адрес сервера' }
++            if (-not [string]$x['User']) { $miss += 'логин' }
++            Show-Msg "FTP включён, но не задан $($miss -join ' и ').`n`nГалка снята: копии будут только локальными. Чтобы включить выгрузку, укажите адрес и логин." 'Warning' 'OK' $main
++        }
++    }
+     if ($tbFtpPass.Text) {
+         $x['Password'] = Protect-Secret $tbFtpPass.Text
+         $tbFtpPass.Text = ''
+@@ -3635,6 +3857,25 @@
          [void](Invoke-BackendUi -ExtraArgs @('-TestOnly', '-FtpOnly') -Title 'Проверка подключения к FTP' -IsTest $true -Owner $main -ShotName 'test-ftp')
      })
  
@@ -991,7 +1125,7 @@
  # ===========================================================================
  # Раздел: Облачное хранение
  # ===========================================================================
-@@ -3690,7 +3892,7 @@
+@@ -3690,7 +3931,7 @@
  $numClSpeed = New-Number 0 1000000 0 110
  $rClSpeed = Add-Row $clGrid 'Ограничить скорость, КБ/с' $numClSpeed '0 - без ограничения.'
  $chkClLogs = New-Check 'Выгружать отчёты (логи) в облако'
@@ -1000,7 +1134,7 @@
  $btnClTest = New-Button 'Проверить подключение' 0 'accent'
  $rClTest = Add-Row $clGrid '' $btnClTest 'Проверка входа, создания папки, записи и удаления тестового файла.'
  $clScroll.Controls.Add($clGrid)
-@@ -3854,14 +4056,14 @@
+@@ -3854,14 +4095,14 @@
  $numFree = New-Number 0 10000 5
  $rFree = Add-Row $stGrid 'Минимум свободного места, ГБ' $numFree 'Если на диске меньше - бэкап не начнётся, в отчёте будет понятная ошибка.'
  $chkCompress = New-Check 'Сжимать копии в архив (экономит место и время выгрузки)'
@@ -1018,7 +1152,7 @@
  
  $chkCopy = New-Check 'Дополнительно сохранять копии в сетевую папку или на другой диск'
  $chkCopy.Font = $Script:FontBold
-@@ -4223,7 +4425,7 @@
+@@ -4223,7 +4464,7 @@
  
  $chkTg = New-Check 'Присылать сообщения в Telegram'
  $chkTg.Font = $Script:FontBold
@@ -1027,7 +1161,7 @@
  $tbTgToken = New-PasswordBox
  $tbTgToken.Width = 380
  $rTgToken = Add-Row $ntGrid 'Токен бота' $tbTgToken 'Как получить: в Telegram найдите @BotFather, отправьте /newbot, придумайте имя - он пришлёт токен вида 123456789:AAE.... Хранится в зашифрованном виде.'
-@@ -4232,7 +4434,7 @@
+@@ -4232,7 +4473,7 @@
  
  $chkMail = New-Check 'Присылать письма на почту'
  $chkMail.Font = $Script:FontBold
@@ -1036,7 +1170,7 @@
  $tbSmtp = New-TextBox 260
  $numSmtpPort = New-Number 1 65535 587 80
  $chkSmtpSsl = New-Check 'Шифрование (STARTTLS)' $true
-@@ -4257,7 +4459,7 @@
+@@ -4257,7 +4498,7 @@
  $chkTray = New-Check 'Показывать значок возле часов (зелёный - всё хорошо, красный - ошибка)'
  $rTray = Add-Row $ntGrid 'Значок на панели задач' $chkTray 'Значок запускается вместе с Windows. По нему видно состояние последнего бэкапа, при ошибке появляется всплывающее сообщение. Правой кнопкой мыши - быстрые действия.'
  $btnNtTest = New-Button 'Отправить проверочное сообщение' 0 'accent'
@@ -1045,7 +1179,7 @@
  $ntScroll.Controls.Add($ntGrid)
  $tabNotify.Controls.Add($ntScroll)
  
-@@ -4362,7 +4564,7 @@
+@@ -4362,7 +4603,7 @@
  }
  $dayPanel = New-Ctl FlowLayoutPanel @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false }
  $dayPanel.Controls.AddRange(@($rbDaily, $rbDays, $daysLine))
@@ -1054,7 +1188,7 @@
  $chkLoggedOff = New-Check 'Выполнять, даже если я не вошёл в Windows'
  $rLoggedOff = Add-Row $scGrid 'Когда я не в системе' $chkLoggedOff 'Понадобится ввести пароль Windows. Без этой галочки бэкап выполняется, только пока вы вошли в систему (экран можно заблокировать).'
  $numRetries = New-Number 0 5 1 60
-@@ -4469,9 +4671,9 @@
+@@ -4469,9 +4710,9 @@
  $rsPanel = New-Ctl Panel @{ Dock = 'Bottom'; Height = 250 }
  $rsGrid = New-Grid 190
  $lblRsSel = New-Ctl Label @{ AutoSize = $true; MaximumSize = (Sz 640 0); Text = 'Выберите копию в списке выше.'; ForeColor = $Script:C.Gray }
@@ -1066,7 +1200,7 @@
  $rbRsNew = New-Ctl RadioButton @{ Text = 'В новую базу:'; AutoSize = $true; Checked = $true; Margin = (Pad 3 6 3 3) }
  $tbRsName = New-TextBox 260
  $rbRsOver = New-Ctl RadioButton @{ Text = 'Заменить существующую (осторожно)'; AutoSize = $true; Margin = (Pad 16 6 3 3) }
-@@ -5039,13 +5241,129 @@
+@@ -5039,13 +5280,129 @@
      [void]$f.ShowDialog($main)
      if ($Script:WizResult) {
          Write-StorageTab
@@ -1197,7 +1331,7 @@
  $main.Add_Shown({
          $Script:UiReady = $true
          $Script:AllowTaskQuery = $true
-@@ -5061,7 +5379,7 @@
+@@ -5061,7 +5418,7 @@
          # фоновое сканирование. Главное окно к этому моменту уже открыто.
          try { $Script:FoundItems = @(Read-DiscoveryCache) } catch { }
          try { Update-MainList } catch { $Script:SelfTestLog.Add("[MAINLIST] $($_.Exception.Message)") }
@@ -1217,7 +1351,7 @@
  Версия 1.3.2: усилены проверки безопасности SFTP и временной рабочей папки, проверка сертификата SQL Server по умолчанию не отключается; добавлены настройки TLS для MySQL/PostgreSQL. Доработан интерфейс — тёмная тема, компактный главный экран с основными действиями и тремя карточками, выдвижная панель настроек по кнопке с шестерёнкой вместо постоянного бокового меню. На главном экране сразу показываются все найденные базы с отдельной галочкой «Резервировать», а при ручном запуске можно выбрать папку для копий. Добавлены выбор основной папки хранения, автоматическая загрузка индивидуальных настроек, мастер первоначальной настройки, ускорен запуск. Все возможности предыдущих версий сохранены.
  
  ## Изменения интерфейса, логики отображения и производительности
-@@ -456,4 +458,38 @@
+@@ -456,4 +458,45 @@
  - восстановление с заменой не уничтожает прежние данные до успешной загрузки новых; опись копии (пути, метка времени) проверяется на подмену;
  - ZIP проверяется по SHA-256 каждого файла (встроенная распаковка .NET не проверяет CRC); скрытые файлы теперь архивируются, проверяются и восстанавливаются;
  - обнаружение: клиенты ищутся и в стандартных каталогах, запросы идут с таймаутом без ожидания пароля, ошибки клиента не попадают в список баз, быстрая проверка не выдаёт «Найдена» за подтверждённую; SQLite, Access и DBF определяются по заголовку файла в просматриваемых папках;
@@ -1258,6 +1392,13 @@
 +- **Мелочи отрисовки:** цвета строк таблицы берутся один раз на проход, ширина колонок обзора меняется только при изменении размера окна, настройка текста в отрисовке вынесена в общую функцию.
 +
 +Проверки: `tools/pslint.py` по 14 файлам — 0 замечаний; статические проверки из `tests/` воспроизведены построчно, регрессий нет (подробности и перечень ранее проваливавшихся устаревших проверок — `AUDIT-REPORT.md`, раздел 17). Запуск окон на Windows не выполнялся.
++
++## Что исправлено при запуске
++
++- **Незаполненный FTP больше не останавливает бэкап.** Если включена выгрузка на FTP, но не задан адрес или логин, программа пишет предупреждение, отключает выгрузку на этот запуск и продолжает работу — копии создаются локально. Раньше запуск сразу останавливался с критической ошибкой «В настройках найдены ошибки (2)».
++- **Окно результатов показывает полный список ошибок.** Многострочные сообщения (например, список проблем конфигурации) выводятся построчно — видно, что именно исправить, а не только «найдены ошибки (2):» без деталей.
++- **Строка состояния в окне запуска вместо «просто загрузки».** Верх окна показывает текущее действие: чтение настроек, проверка папки, проверка сервера и порта, имя выполняемого задания и последняя операция движка. После чтения настроек полоса прогресса переключается с бегущей на счётную — по числу заданий.
++- **Настройки FTP не сохраняются неполными.** Если включить FTP без адреса или логина, при сохранении галка снимается с предупреждением — такой конфиг не попадёт в файл.
 --- a/AUDIT-REPORT.md
 +++ b/AUDIT-REPORT.md
 @@ -1,4 +1,4 @@
@@ -1266,7 +1407,7 @@
  
  ## 0. Главное: что проверялось и чем
  
-@@ -203,3 +203,115 @@
+@@ -203,3 +203,154 @@
  
  - Windows PowerShell 5.1 Parser API для каждого `.ps1`; исполнение `tests/test-*.ps1`; запуск WinForms; клики/потоки/DPI/доступность; фактические ACL на Windows; Планировщик; реальное резервное копирование и восстановление для MySQL/MariaDB, PostgreSQL, SQL Server, SQLite, Access/DBF и 1С; SFTP/FTPS/rclone; проверка TLS на сетевом уровне; нагрузочное тестирование и поведение после внезапного завершения процесса.
  - В текущем повторном аудите дополнительно сверены параметры SFTP HostKey, TLS MySQL/MariaDB и sqlcmd с документацией поставщиков. Эти внешние документы уточняют контракт параметров, но не заменяют интеграционные испытания на Windows. Следовательно, эта сборка прошла статическую инженерную проверку, но **не является подтверждённой эксплуатационными испытаниями Windows-сборкой**.
@@ -1382,6 +1523,45 @@
 +- Состав ZIP (21 запись) и `.diff` пересобраны из `/tmp/orig`; распаковка свежего архива + прогон pslint и построчных проверок на копии.
 +
 +**НЕ проверено:** открытие окон, реальное сетевое сканирование, длительная запись лога и чтение истории на Windows.
++
++## 18. Незаполненный FTP и строка состояния окна запуска (18.12.2026)
++
++**Статус: ИЗМЕНЕНО, НЕ ПРОВЕРЕНО запуском (окна и сеть).** Жалоба с Windows: бэкап остановился критической ошибкой «В настройках найдены ошибки (2)» при пустых Host/User у включённого FTP; в окне запуска до и после ошибки — только бегущая полоса, а список из двух ошибок в сообщении не отображался.
++
++### Причина
++
++- Конфиг содержал `Ftp.Enabled = true` при пустых `Host` и `User` (например, галка «Включить FTP» в настройках без заполненных полей — такой файл можно было сохранить без предупреждений). Проверка `Import-BackupConfig` в исходной 1.3.2 добавляла оба поля в список проблем и бросала throw — вся работа останавливалась, хотя FTP для локальных копий не обязателен.
++- `Write-ErrorDetails` писал сообщение исключения одной строкой лога; многострочный текст (список ошибок с переводами строк) окно отбрасывало — у оставалась только первая строка «В настройках найдены ошибки (2):» без перечня.
++- Окно `Show-RunWindow` обновляло строку стадии только по заголовкам заданий/итогов; до первого задания (и при ранней ошибке) `$lblStage` оставалась «Запуск...» при бегущей полосе.
++
++### Что сделано
++
++**Backup-Databases.ps1:**
++
++1. `Import-BackupConfig`: при `Ftp.Enabled = true` без адреса или логина — вместо throw предупреждение в журнале («загрузка на FTP отключена, копии будут только локальными…»), `Enabled` выставляется в `false` в прочитанном конфиге (PSCustomObject и IDictionary — оба варианта). Ошибки разбора `Enabled` и остальные проверки (задания, Retention, CopyTo, числовые поля) остаются фатальными как раньше.
++2. `Write-ErrorDetails`: сообщение исключения разбивается по переводам строк, каждая строка пишется отдельной строкой лога с уровнем ERROR — окно и Блокнот показывают весь список (продолжения попадают и в сводку ошибок `ErrLogFile` по общим правилам).
++
++**BackupManager.ps1:**
++
++3. `Show-RunWindow` — строка состояния вместо «просто загрузки»:
++   - начальный текст «Подготовка: чтение настроек...», `AutoEllipsis` для длинных строк;
++   - специальные стадии для ранних сообщений: «Чтение настроек...», «Настройки проверены», «Проверка папки для копий...», «Проверка сервера, порта и баз...» (плюс прежние: FTP, восстановление, распаковка);
++   - при сообщении «Конфигурация корректна, заданий: N» полоса прогресса переключается с Marquee на счётную (N×10, старт 1) — видно, что программа пошла дальше настроек, и переход к «ЗАДАНИЕ [i/n]» использует ту же шкалу;
++   - для прочих не-DEBUG строк (кроме разделителей) стадия = последнее действие движка, внутри задания — с префиксом «Копирование - задание i из n: имя: действие» (`$st.JobLabel`); после «ИТОГИ» префикс сбрасывается.
++4. `Read-FtpTab`: при сохранении с включённым FTP без адреса или логина галка снимается (`Enabled = false`), показывается предупреждение (вне SelfTest) — неполный конфиг не сохраняется. Само чтение остальных полей не менялось.
++
++### Что не менялось
++
++Поведение при корректно заполненном FTP, остальные проверки `Import-BackupConfig`, формат строк лога (одна запись = одна строка с таймстампом), парсер окна, SelfTest-снимки, тексты кнопок и результатов.
++
++### Проверено статически
++
++- `tools/pslint.py` по 14 файлам: **349 функций, 0 замечаний**; UTF-8 BOM + LF во всех 14 `.ps1`.
++- Сравнение функций с HEAD `21f01dc`: изменились ровно `Import-BackupConfig`, `Write-ErrorDetails`, `Show-RunWindow`, `Read-FtpTab`; набор из 349 функций не изменился.
++- Пины `tests/*.ps1` на изменённые функции: `Import-BackupConfig` извлекается в `test-backend-logic` — в его тестовых конфигах секции `Ftp` нет, изменённая ветка не задействуется (демо/неизвестный тип/валидный конфиг — без изменений); `Write-ErrorDetails`, `Show-RunWindow`, `Read-FtpTab` в tests не извлекаются и литералами не проверяются (grep по tests: «не задан Host», «Сообщение», «lblStage», «Read-FtpTab», «Запуск...» — отсутствуют).
++- Итог по пинам: ни один тестовый литерал не удалён и не изменён этой правкой.
++
++**НЕ проверено:** открытие окон, реальный запуск бэкапа с пустым FTP, показ предупреждения при сохранении, поведение полосы прогресса на Windows.
 --- a/tests/test-engine-safety.ps1
 +++ b/tests/test-engine-safety.ps1
 @@ -1,4 +1,4 @@

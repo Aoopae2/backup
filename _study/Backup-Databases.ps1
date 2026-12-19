@@ -322,7 +322,11 @@ function Write-ErrorDetails {
     $Script:ErrorCount++
     $ex = $Err.Exception
     Write-Log "$Context" ERROR
-    Write-Log "  Сообщение         : $($ex.Message)" ERROR
+    # Сообщение может содержать несколько строк (список ошибок конфигурации):
+    # пишем каждую строкой лога, иначе окно и Блокнот видят только первую.
+    $msgLines = @(([string]$ex.Message) -split "`r?`n")
+    Write-Log "  Сообщение         : $($msgLines[0])" ERROR
+    for ($mi = 1; $mi -lt $msgLines.Count; $mi++) { Write-Log "  $($msgLines[$mi])" ERROR }
     Write-Log "  Тип исключения    : $($ex.GetType().FullName)" ERROR
     $inner = $ex.InnerException
     $depth = 0
@@ -840,8 +844,18 @@ function Import-BackupConfig([string]$Path) {
         $ftpOn = $false
         try { $ftpOn = Get-Bool $ftp 'Enabled' $false } catch { $problems.Add("Ftp: $($_.Exception.Message)") }
         if ($ftpOn) {
-            if (-not (Get-Opt $ftp 'Host' '')) { $problems.Add('Ftp: не задан Host') }
-            if (-not (Get-Opt $ftp 'User' '')) { $problems.Add('Ftp: не задан User') }
+            $ftpHost = [string](Get-Opt $ftp 'Host' '')
+            $ftpUser = [string](Get-Opt $ftp 'User' '')
+            if (-not $ftpHost -or -not $ftpUser) {
+                # Незаполненный FTP не должен останавливать весь бэкап: загрузка
+                # и так невозможна без адреса и логина - копии остаются локальными.
+                # Раньше здесь был throw, и один незаполненный раздел ломал запуск.
+                $miss = @()
+                if (-not $ftpHost) { $miss += 'адрес (Host)' }
+                if (-not $ftpUser) { $miss += 'логин (User)' }
+                Write-Log "FTP включён, но не задан $($miss -join ' и ') - загрузка на FTP отключена, копии будут только локальными. Заполните раздел FTP в настройках." WARN
+                if ($ftp -is [System.Collections.IDictionary]) { $ftp['Enabled'] = $false } else { $ftp.Enabled = $false }
+            }
         }
     }
     $ret = Get-Opt $cfg 'Retention' $null

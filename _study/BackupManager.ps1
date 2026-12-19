@@ -1324,7 +1324,7 @@ function Show-RunWindow {
 
     # Верх: стадия и прогресс
     $top = New-Ctl Panel @{ Dock = 'Top'; Height = 78; Padding = (Pad 16 10 16 8); BackColor = $Script:C.Header }
-    $lblStage = New-Ctl Label @{ Text = 'Запуск...'; AutoSize = $false; Dock = 'Top'; Height = 28; Font = $Script:FontBig }
+    $lblStage = New-Ctl Label @{ Text = 'Подготовка: чтение настроек...'; AutoSize = $false; AutoEllipsis = $true; Dock = 'Top'; Height = 28; Font = $Script:FontBig }
     $progress = New-Ctl ProgressBar @{ Dock = 'Top'; Height = 18; Style = 'Marquee'; MarqueeAnimationSpeed = 30 }
     $top.Controls.Add($progress); $top.Controls.Add($lblStage)
 
@@ -1358,7 +1358,7 @@ function Show-RunWindow {
 
     $f.Controls.Add($rtbHolder); $f.Controls.Add($banner); $f.Controls.Add($top); $f.Controls.Add($bottom)
 
-    $st = @{ Items = (New-Object System.Collections.Generic.List[object]); Count = 0; Done = $false; LogPath = $ViewFile; Exit = -1; Jobs = 0; Offset = [long]0; Pending = ''; Decoder = [System.Text.Encoding]::UTF8.GetDecoder() }
+    $st = @{ Items = (New-Object System.Collections.Generic.List[object]); Count = 0; Done = $false; LogPath = $ViewFile; Exit = -1; Jobs = 0; Offset = [long]0; Pending = ''; Decoder = [System.Text.Encoding]::UTF8.GetDecoder(); JobLabel = '' }
     if ($Run) { $st.LogPath = $Run.Log }
 
     $renderItem = {
@@ -1402,6 +1402,7 @@ function Show-RunWindow {
         $t = $Matches[1]; $lvl = $Matches[2]; $msg = $Matches[3]
         if ($msg -match '^[=#]{10,}$') { return }
         $isHead = $false
+        $stageNew = $null
         if ($msg -match '^ЗАДАНИЕ \[(\d+)/(\d+)\]: (.+?)  \(') {
             $isHead = $true
             $i = [int]$Matches[1]; $n = [int]$Matches[2]; $jn = $Matches[3]
@@ -1410,22 +1411,48 @@ function Show-RunWindow {
             $progress.Value = [Math]::Min($progress.Maximum, ($i - 1) * 10 + 1)
             $verb = 'Копирование'
             if ($IsTest) { $verb = 'Проверка' }
-            $lblStage.Text = "$verb - задание $i из ${n}: $jn"
+            $stageNew = "$verb - задание $i из ${n}: $jn"
+            $st.JobLabel = $stageNew
         } elseif ($msg -eq 'ИТОГИ') {
             $isHead = $true
             $progress.Style = 'Continuous'
             $progress.Value = $progress.Maximum
-            $lblStage.Text = 'Подведение итогов...'
+            $stageNew = 'Подведение итогов...'
+            $st.JobLabel = ''
+        } elseif ($msg -match '^Конфигурация корректна, заданий: (\d+)$') {
+            # Число заданий известно - переключаем полосу с бегущей на счётную:
+            # до первого задания видно, что программа пошла дальше настроек.
+            $stageNew = 'Настройки проверены'
+            $total = [int]$Matches[1]
+            if ($total -gt 0) {
+                $progress.Style = 'Continuous'
+                $progress.Maximum = $total * 10
+                $progress.Value = 1
+            }
+        } elseif ($msg -like 'Чтение конфигурации*') {
+            $stageNew = 'Чтение настроек...'
+        } elseif ($msg -like 'Папка резервных копий*') {
+            $stageNew = 'Проверка папки для копий...'
+        } elseif ($msg -like '  Проверка доступности*') {
+            $stageNew = 'Проверка сервера, порта и баз...'
         } elseif ($msg -like 'Проверка FTP-сервера*') {
-            $lblStage.Text = 'Проверка FTP-сервера...'
+            $stageNew = 'Проверка FTP-сервера...'
         } elseif ($msg -like 'Выгрузка логов на FTP*') {
-            $lblStage.Text = 'Выгрузка логов на FTP...'
+            $stageNew = 'Выгрузка логов на FTP...'
         } elseif ($msg -match '^(ПРОВЕРОЧНОЕ )?ВОССТАНОВЛЕНИЕ') {
             $isHead = $true
-            $lblStage.Text = 'Восстановление из копии...'
+            $stageNew = 'Восстановление из копии...'
         } elseif ($msg -like '*Распаковка копии*') {
-            $lblStage.Text = 'Распаковка копии...'
+            $stageNew = 'Распаковка копии...'
         }
+        if ($null -eq $stageNew -and $lvl -ne 'DEBUG') {
+            # Строка состояния вместо «просто загрузки»: показываем последнее
+            # действие движка (чтение настроек, выгрузку архива, текст ошибки),
+            # а внутри задания - вместе с его именем.
+            $stageNew = $msg
+            if ($st.JobLabel) { $stageNew = "$($st.JobLabel): $msg" }
+        }
+        if ($null -ne $stageNew) { $lblStage.Text = $stageNew }
         if ($msg -match 'Код выхода: (\d)') { $st.Exit = [int]$Matches[1] }
         $it = @{ T = $t; L = $lvl; M = $msg; Head = $isHead }
         $st.Items.Add($it)
@@ -3793,6 +3820,18 @@ function Read-FtpTab {
     $x['Host'] = ($tbFtpHost.Text.Trim() -replace '^(ftps?://)', '').TrimEnd('/')
     $x['Port'] = [int]$numFtpPort.Value
     $x['User'] = $tbFtpUser.Text.Trim()
+    if ($x['Enabled'] -and (-not [string]$x['Host'] -or -not [string]$x['User'])) {
+        # Без адреса и логина загрузка невозможна: не сохраняем включённый FTP,
+        # иначе следующий бэкап упрётся в проверку настроек и остановится.
+        $x['Enabled'] = $false
+        $chkFtp.Checked = $false
+        if (-not $Script:SelfTest) {
+            $miss = @()
+            if (-not [string]$x['Host']) { $miss += 'адрес сервера' }
+            if (-not [string]$x['User']) { $miss += 'логин' }
+            Show-Msg "FTP включён, но не задан $($miss -join ' и ').`n`nГалка снята: копии будут только локальными. Чтобы включить выгрузку, укажите адрес и логин." 'Warning' 'OK' $main
+        }
+    }
     if ($tbFtpPass.Text) {
         $x['Password'] = Protect-Secret $tbFtpPass.Text
         $tbFtpPass.Text = ''
