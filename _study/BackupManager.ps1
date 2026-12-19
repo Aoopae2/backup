@@ -535,7 +535,6 @@ function New-Ctl {
     return $c
 }
 function Sz([int]$w, [int]$h) { New-Object System.Drawing.Size($w, $h) }
-function Pt([int]$x, [int]$y) { New-Object System.Drawing.Point($x, $y) }
 function Pad([int]$l, [int]$t, [int]$r, [int]$b) { New-Object System.Windows.Forms.Padding($l, $t, $r, $b) }
 
 # ---------------------------------------------------------------------------
@@ -3308,8 +3307,6 @@ $lblFoundStatus.AutoSize = $true
 $lblFoundStatus.Dock = 'None'
 $lblFoundStatus.MaximumSize = Sz 760 0
 $lblFoundStatus.Margin = Pad 4 8 4 4
-
-
 
 function Get-RuPlural([int]$n, [string]$One, [string]$Few, [string]$Many) {
     $m10 = $n % 10; $m100 = $n % 100

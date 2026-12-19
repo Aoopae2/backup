@@ -3346,7 +3346,6 @@ function Restore-OneC($Job, [string]$JobName, [string]$Dir, $Man, $Res) {
     $Res.DbOk.Add($it.Name)
 }
 
-
 function Invoke-Restore {
     $arch = $RestoreArchive
     if (-not $arch -or -not (Test-Path -LiteralPath $arch)) { throw "Файл копии не найден: '$arch'" }
